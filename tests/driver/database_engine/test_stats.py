@@ -7,8 +7,9 @@ throughput-duration branch, result/error tallies, and run-metadata fields.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import sqlalchemy as sa
@@ -30,9 +31,11 @@ from jkent.driver.database_engine.stats import (
     get_stats,
     read_run_summary,
 )
+from jkent.driver.unified_driver.run import ScrapeRun
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Any
 
 
 async def _insert_request(
@@ -555,3 +558,20 @@ async def test_throughput_counts_completed_rows_without_timestamps(
     assert stats.throughput.average_response_time_seconds == pytest.approx(
         30.0, abs=1e-3
     )
+
+
+async def test_run_stats_method(
+    sql_manager: SQLManager, tmp_path: Path
+) -> None:
+    """ScrapeRun.stats() is the public wrapper over get_stats."""
+    run = ScrapeRun(cast("Any", object()), tmp_path / "unused.db")
+
+    with pytest.raises(RuntimeError, match="not open"):
+        await run.stats()
+
+    await _insert_request(sql_manager, status="pending")
+    # Stand in for open(): what makes a run open is its exit stack.
+    run._db = sql_manager
+    run._exit_stack = contextlib.AsyncExitStack()
+    stats = await run.stats()
+    assert stats.queue.pending == 1
