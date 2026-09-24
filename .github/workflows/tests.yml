@@ -67,6 +67,25 @@ jobs:
           PYYAML_FORCE_LIBYAML: "1"
         run: uv sync
 
+      # Camoufox is not in any public image and is a ~200MB fetch, so take it
+      # on one interpreter only: it bundles its own Firefox and nothing about
+      # it varies by Python version. That job runs pytest with --camoufox,
+      # which fetches the browser on a cache miss and runs the camoufox-marked
+      # tests and the form-transport conformance rig's camoufox leg; a
+      # camoufox that fails to launch fails them. The other jobs run without
+      # the flag: those tests skip ("needs --camoufox") and the rig compares
+      # httpx and chromium only.
+      - name: Cache camoufox browser
+        if: matrix.python-version == '3.13'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/camoufox
+          key: camoufox-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+
+      - name: Run the camoufox tests on this job
+        if: matrix.python-version == '3.13'
+        run: echo "PYTEST_ADDOPTS=--camoufox" >> "$GITHUB_ENV"
+
       - name: Run tests
         run: uv run pytest -q -n auto
 
