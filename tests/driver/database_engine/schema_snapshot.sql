@@ -31,8 +31,8 @@ CREATE INDEX idx_requests_response_status_code ON requests (response_status_code
 -- index: idx_requests_speculation
 CREATE INDEX idx_requests_speculation ON requests (speculation_tracking_id);
 
--- index: idx_requests_status_priority
-CREATE INDEX idx_requests_status_priority ON requests (status, priority, id);
+-- index: idx_requests_status_lane_priority
+CREATE INDEX idx_requests_status_lane_priority ON requests (status, rate_limit, priority, id);
 
 -- index: idx_requests_step
 CREATE INDEX idx_requests_step ON requests (step);

@@ -4,20 +4,30 @@
 ``id`` ascending — so lower priority values come out first, and ties
 within a priority come out FIFO (insertion order). These tests enqueue via
 ``RequestQueue.insert_root_request`` and drain with ``get_next_request``.
+
+Asked for particular rate-limit lanes, a dequeue claims the same way among
+the rows in those lanes only, and leaves every other row pending.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
+
 from jkent.data_types import (
+    NO_RATE_LIMIT,
+    BaseScraper,
+    CappedPace,
     HttpMethod,
     HTTPRequestParams,
+    RateLimitTable,
     Request,
+    ScraperConfigError,
 )
 from jkent.driver.database_engine.sql_manager import SQLManager
 from jkent.driver.unified_driver.persistence import RequestQueue
-from tests.db_queries import get_request_row
+from tests.db_queries import fetch_requests, get_request_row
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -175,3 +185,168 @@ async def test_in_flight_count_tracks_claims(
 
     queue.request_done()
     assert queue.in_flight_count == 0
+
+
+# --- Claiming for particular lanes ----------------------------------------
+
+
+class _LanedScraper(BaseScraper[dict[str, object]]):
+    named_rate_limits = {
+        "downloads": CappedPace(seconds=5),
+        "search": CappedPace(seconds=1),
+    }
+
+
+def _laned(url: str, priority: int, lane: str | None) -> Request:
+    return Request(
+        request=HTTPRequestParams(method=HttpMethod.GET, url=url),
+        step="parse_detail",
+        current_location=url,
+        priority=priority,
+        rate_limit=lane,
+    )
+
+
+async def _laned_queue(sql_manager: SQLManager) -> RequestQueue:
+    """Downloads most urgent, then a search, then two default-lane pages."""
+    queue = RequestQueue(
+        sql_manager, rate_limits=RateLimitTable.for_scraper(_LanedScraper)
+    )
+    for url, priority, lane in [
+        ("https://example.com/page-b", 5, None),
+        ("https://example.com/file-a", 1, "downloads"),
+        ("https://example.com/page-a", 5, None),
+        ("https://example.com/search", 3, "search"),
+        ("https://example.com/file-b", 1, "downloads"),
+        ("https://example.com/s3", 7, NO_RATE_LIMIT),
+    ]:
+        await queue.insert_root_request(_laned(url, priority, lane))
+    return queue
+
+
+async def _claim_url(queue: RequestQueue, lanes: list[str]) -> str | None:
+    dequeued = await queue.get_next_request(lanes)
+    return None if dequeued is None else dequeued.request.request.url
+
+
+async def test_a_lane_filter_claims_only_from_those_lanes(
+    sql_manager: SQLManager,
+) -> None:
+    queue = await _laned_queue(sql_manager)
+
+    # The downloads are the most urgent work, but their lane was not asked
+    # for: the best row of the lanes that were comes out instead.
+    assert await _claim_url(queue, ["default", NO_RATE_LIMIT]) == (
+        "https://example.com/page-b"
+    )
+    assert await _claim_url(queue, ["default", NO_RATE_LIMIT]) == (
+        "https://example.com/page-a"
+    )
+    assert await _claim_url(queue, ["default", NO_RATE_LIMIT]) == (
+        "https://example.com/s3"
+    )
+    assert await _claim_url(queue, ["default", NO_RATE_LIMIT]) is None
+    # Nothing was claimed on the way to finding nothing.
+    assert queue.in_flight_count == 3
+
+
+async def test_a_lane_filter_keeps_priority_then_fifo_across_its_lanes(
+    sql_manager: SQLManager,
+) -> None:
+    queue = await _laned_queue(sql_manager)
+    lanes = ["search", "downloads"]
+
+    assert [await _claim_url(queue, lanes) for _ in range(4)] == [
+        "https://example.com/file-a",
+        "https://example.com/file-b",
+        "https://example.com/search",
+        None,
+    ]
+
+
+async def test_no_lanes_claims_nothing_and_none_claims_any(
+    sql_manager: SQLManager,
+) -> None:
+    queue = await _laned_queue(sql_manager)
+
+    assert await queue.get_next_request([]) is None
+    dequeued = await queue.get_next_request()
+    assert dequeued is not None
+    assert dequeued.request.request.url == "https://example.com/file-a"
+
+
+async def test_a_lane_filter_skips_a_retry_still_in_backoff(
+    sql_manager: SQLManager,
+) -> None:
+    queue = await _laned_queue(sql_manager)
+    dequeued = await queue.get_next_request(["downloads"])
+    assert dequeued is not None
+    await sql_manager.schedule_retry(dequeued.request_id, 60.0, 60.0, "boom")
+
+    assert await _claim_url(queue, ["downloads"]) == (
+        "https://example.com/file-b"
+    )
+    assert await _claim_url(queue, ["downloads"]) is None
+
+
+async def test_no_filter_keeps_priority_then_fifo_across_every_lane(
+    sql_manager: SQLManager,
+) -> None:
+    queue = await _laned_queue(sql_manager)
+
+    assert await _drain_urls(queue) == [
+        "https://example.com/file-a",
+        "https://example.com/file-b",
+        "https://example.com/search",
+        "https://example.com/page-b",
+        "https://example.com/page-a",
+        "https://example.com/s3",
+    ]
+
+
+async def test_no_filter_still_claims_a_row_in_a_lane_off_the_table(
+    sql_manager: SQLManager,
+) -> None:
+    """A lane the queue's table does not name is claimed, and fails loudly.
+
+    It cannot be left pending unclaimed: ``seconds_until_next_pending``
+    counts every pending row, so the pool would wait on it forever. Claimed,
+    it fails where its lane code is decoded, and the row is marked failed.
+    """
+    queue = await _laned_queue(sql_manager)
+    bare = RequestQueue(sql_manager)  # default and none only
+
+    claimed = [
+        await _claim_url(bare, ["default", NO_RATE_LIMIT]) for _ in "abc"
+    ]
+    assert claimed[-1] == "https://example.com/s3"
+    with pytest.raises(ScraperConfigError, match="has no lane"):
+        await bare.get_next_request()
+
+    failed = await fetch_requests(sql_manager, "failed")
+    assert [row.url for row in failed] == ["https://example.com/file-a"]
+    assert await _claim_url(queue, ["downloads"]) == (
+        "https://example.com/file-b"
+    )
+
+
+async def test_no_filter_skips_a_retry_still_in_backoff(
+    sql_manager: SQLManager,
+) -> None:
+    queue = await _laned_queue(sql_manager)
+    dequeued = await queue.get_next_request()
+    assert dequeued is not None
+    assert dequeued.request.request.url == "https://example.com/file-a"
+    await sql_manager.schedule_retry(dequeued.request_id, 60.0, 60.0, "boom")
+
+    assert [
+        dequeued.request.request.url
+        for _ in range(6)
+        if (dequeued := await queue.get_next_request()) is not None
+    ] == [
+        "https://example.com/file-b",
+        "https://example.com/search",
+        "https://example.com/page-b",
+        "https://example.com/page-a",
+        "https://example.com/s3",
+    ]

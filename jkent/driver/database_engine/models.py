@@ -204,10 +204,19 @@ class Request(CompressedPayloadColumns, Base):
             name="uq_requests_dedup_key",
             sqlite_on_conflict="IGNORE",
         ),
-        # Ties within a priority dequeue FIFO by id. Named explicitly: with
-        # ANALYZE statistics SQLite will not order by the rowid an index
-        # carries implicitly, and falls back to a sort.
-        sa.Index("idx_requests_status_priority", "status", "priority", "id"),
+        # Dequeue order within one rate-limit lane: by priority, ties FIFO
+        # by id. A dequeue searches it once per lane it claims from, and
+        # one that claims from any lane reads the pending lanes off it
+        # too. ``id`` is named explicitly: with ANALYZE statistics SQLite
+        # will not order by the rowid an index carries implicitly, and
+        # falls back to a sort.
+        sa.Index(
+            "idx_requests_status_lane_priority",
+            "status",
+            "rate_limit",
+            "priority",
+            "id",
+        ),
         sa.Index("idx_requests_step", "step"),
         sa.Index("idx_requests_cache_key", "cache_key"),
         sa.Index("idx_requests_parent", "parent_request_id"),

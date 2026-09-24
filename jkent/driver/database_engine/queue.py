@@ -38,7 +38,7 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
 
     from jkent.driver.database_engine.sql_manager import (
         DequeuedRow,
@@ -362,15 +362,27 @@ class RequestQueue:
             reseedable=request.reseedable,
         )
 
-    async def get_next_request(self) -> Dequeued | None:
+    async def get_next_request(
+        self, lanes: Collection[str] | None = None
+    ) -> Dequeued | None:
         """Get the next pending request from the database.
 
+        Args:
+            lanes: Rate-limit lane names to claim from; ``None`` for any
+                lane. A worker passes the lanes that can send now, so a
+                request is only claimed when its lane is ready for it.
+
         Returns:
-            :class:`Dequeued`, or None if queue is empty.
+            :class:`Dequeued`, or None if no request qualifies.
 
         Notes:
             - Skips requests in retry backoff (started_at > current time)
         """
+        codes = (
+            None
+            if lanes is None
+            else [self._rate_limits.encode(name) for name in lanes]
+        )
         # Atomically dequeue the next pending request (UPDATE ... RETURNING,
         # so two workers can never claim the same row).
         #
@@ -381,7 +393,7 @@ class RequestQueue:
         self._in_flight += 1
         handed_over = False
         try:
-            row = await self.db.dequeue_next_request()
+            row = await self.db.dequeue_next_request(codes)
             if row is None:
                 return None
             try:
