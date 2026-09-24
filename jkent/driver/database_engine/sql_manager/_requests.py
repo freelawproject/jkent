@@ -29,6 +29,8 @@ from jkent.driver.database_engine.timestamps import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sqlalchemy import Select
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -168,25 +170,122 @@ async def mark_failed(
     )
 
 
-def next_pending_id() -> Select[tuple[int]]:
+def _dequeuable() -> tuple[sa.ColumnElement[bool], ...]:
+    """What makes a row claimable: pending, and past any retry backoff.
+
+    Returns:
+        The ``WHERE`` terms every dequeue selection shares.
+    """
+    return (
+        Request.status == RequestStatus.PENDING,
+        or_(
+            Request.started_at.is_(None),
+            Request.started_at <= func.datetime("now", "subsec"),
+        ),
+    )
+
+
+def _pending_lanes() -> sa.CTE:
+    """Every lane code with a pending row, as the one-column CTE ``code``.
+
+    A loose index scan: one seek of ``idx_requests_status_lane_priority``
+    for the lowest pending lane, then one for the next lane above each, so
+    it costs a seek per lane however deep the backlog. A plain ``SELECT
+    DISTINCT`` walks every pending row unless ANALYZE statistics are
+    present, and jkent never runs ANALYZE.
+
+    The last row is a NULL ``code`` (no lane above the highest), which
+    matches no row.
+
+    Returns:
+        The recursive CTE.
+    """
+    after = Request.__table__.alias()
+    lanes = (
+        select(func.min(Request.rate_limit).label("code"))
+        .where(Request.status == RequestStatus.PENDING)
+        .cte("pending_lane", recursive=True)
+    )
+    following = (
+        select(func.min(after.c.rate_limit))
+        .where(
+            after.c.status == RequestStatus.PENDING,
+            after.c.rate_limit > lanes.c.code,
+        )
+        .correlate(lanes)
+        .scalar_subquery()
+    )
+    return lanes.union_all(select(following).where(lanes.c.code.is_not(None)))
+
+
+def _next_pending_id_any_lane() -> Select[tuple[int]]:
+    """:func:`next_pending_id` over every lane :func:`_pending_lanes` finds.
+
+    Returns:
+        The select, built once: it takes no parameters, and building it
+        costs more than running it.
+    """
+    lanes = _pending_lanes()
+    candidate = Request.__table__.alias()
+    best_in_lane = (
+        select(Request.id)
+        .where(*_dequeuable(), Request.rate_limit == lanes.c.code)
+        .order_by(Request.priority.asc(), Request.id.asc())
+        .limit(1)
+        .correlate(lanes)
+        .scalar_subquery()
+    )
+    return (
+        select(candidate.c.id)
+        .select_from(lanes)
+        .join(candidate, candidate.c.id == best_in_lane)
+        .order_by(candidate.c.priority.asc(), candidate.c.id.asc())
+        .limit(1)
+    )
+
+
+_NEXT_PENDING_ID_ANY_LANE: Final = _next_pending_id_any_lane()
+
+
+def next_pending_id(
+    rate_limits: Sequence[int] | None = None,
+) -> Select[tuple[int]]:
     """The id of the row the next dequeue claims.
 
-    Pending and past any retry backoff, by priority, then FIFO by id —
-    the order ``idx_requests_status_priority`` stores, so no sort.
+    Pending and past any retry backoff, by priority, then FIFO by id.
+    Each lane's best row is found by its own search of
+    ``idx_requests_status_lane_priority``, which stores that order, and the
+    best of those wins, so a deep backlog in a lane that is not being asked
+    for is never walked and the only sort is over one row per lane.
+
+    With *rate_limits*, those are the lanes searched. Without, the lanes
+    are every lane with a pending row, read off the same index by
+    :func:`_pending_lanes` — not the scraper's lane table, so a row whose
+    lane the table does not name is still claimed, and fails loudly where
+    its lane is decoded, rather than sitting pending forever.
+
+    Args:
+        rate_limits: Lane codes to claim from; ``None`` for any lane.
 
     Returns:
         The select yielding that one id, if any row qualifies.
     """
-    return (
-        select(Request.id)
-        .where(
-            Request.status == RequestStatus.PENDING,
-            or_(
-                Request.started_at.is_(None),
-                Request.started_at <= func.datetime("now", "subsec"),
-            ),
+    if rate_limits is None:
+        return _NEXT_PENDING_ID_ANY_LANE
+    best_per_lane = [
+        select(
+            select(Request.id, Request.priority)
+            .where(*_dequeuable(), Request.rate_limit == code)
+            .order_by(Request.priority.asc(), Request.id.asc())
+            .limit(1)
+            .subquery()
         )
-        .order_by(Request.priority.asc(), Request.id.asc())
+        for code in rate_limits
+    ]
+    best = sa.union_all(*best_per_lane).subquery()
+    return (
+        select(best.c.id)
+        .order_by(best.c.priority.asc(), best.c.id.asc())
         .limit(1)
     )
 
@@ -330,6 +429,7 @@ class RequestQueueMixin(SQLManagerBase):
 
     async def dequeue_next_request(
         self,
+        rate_limits: Sequence[int] | None = None,
     ) -> DequeuedRow | None:
         """Atomically dequeue the next pending request.
 
@@ -344,14 +444,21 @@ class RequestQueueMixin(SQLManagerBase):
         quantize eligibility to second boundaries — re-synchronizing the
         very retries the sub-second jitter was written to spread out.
 
+        Args:
+            rate_limits: Lane codes to claim from (``requests.rate_limit``);
+                ``None`` claims from any lane. An empty sequence claims
+                nothing.
+
         Returns:
-            :class:`DequeuedRow` or None if the queue is empty.
+            :class:`DequeuedRow`, or None if no row qualifies.
         """
+        if rate_limits is not None and not rate_limits:
+            return None
         async with self._write_session() as session:
             stmt = transition_stmt(
                 RequestStatus.PENDING,
                 RequestStatus.IN_PROGRESS,
-                Request.id == next_pending_id().scalar_subquery(),
+                Request.id == next_pending_id(rate_limits).scalar_subquery(),
                 started_at=now(),
             ).returning(*_DEQUEUED_COLUMNS)
             result = await session.execute(stmt)

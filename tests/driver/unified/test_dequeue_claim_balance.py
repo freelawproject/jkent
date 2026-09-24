@@ -87,7 +87,9 @@ class _StubDB:
         self._mark_failed_raises = mark_failed_raises
         self.failed: list[tuple[int, str]] = []
 
-    async def dequeue_next_request(self) -> DequeuedRow | None:
+    async def dequeue_next_request(
+        self, rate_limits: list[int] | None = None
+    ) -> DequeuedRow | None:
         if self._raises is not None:
             raise self._raises
         return self._row
