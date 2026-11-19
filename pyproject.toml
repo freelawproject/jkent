@@ -19,7 +19,6 @@ dependencies = [
     "lxml>=5.2",
     # used via lxml's .cssselect()
     "cssselect",
-    "pyrate-limiter>=4.0.0",
     "typing-extensions>=4.15.0",
 ]
 authors = [{ name = "Free Law Project" }]
