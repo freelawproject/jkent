@@ -771,6 +771,39 @@ def test_for_request_routes_by_lane_name() -> None:
     )
 
 
+def test_next_ready_in_looks_only_at_the_lanes_named() -> None:
+    limiters = RateLimiters.for_table(
+        RateLimitTable.for_scraper(_LanedScraper)
+    )
+    limiters[DEFAULT_RATE_LIMIT].reserve()  # half a second out
+    limiters["downloads"].reserve()  # in flight: cannot say when
+    assert limiters.next_ready_in([DEFAULT_RATE_LIMIT]) == pytest.approx(
+        0.5, abs=0.05
+    )
+    assert limiters.next_ready_in(["downloads", "search"]) is None
+    assert limiters.next_ready_in([]) is None
+    assert limiters.next_ready_in() == pytest.approx(0.5, abs=0.05)
+
+
+def test_find_for_request_is_for_request_without_the_raise() -> None:
+    limiters = RateLimiters.for_table(
+        RateLimitTable.for_scraper(_LanedScraper)
+    )
+    assert (
+        limiters.find_for_request(_request()) is limiters[DEFAULT_RATE_LIMIT]
+    )
+    assert (
+        limiters.find_for_request(_request(rate_limit="downloads"))
+        is limiters["downloads"]
+    )
+    assert (
+        RateLimiters.unlimited().find_for_request(
+            _request(rate_limit="downloads")
+        )
+        is None
+    )
+
+
 def test_for_request_unknown_lane_raises() -> None:
     limiters = RateLimiters.unlimited()
     with pytest.raises(ValueError, match="downloads"):
