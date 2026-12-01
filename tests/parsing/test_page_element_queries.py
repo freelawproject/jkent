@@ -394,44 +394,45 @@ _TWO_ID_SUBMITS = (
 #
 # What a browser would submit for a given form, as a table: each row is
 # (name, controls, submit_selector, submitted data). The expectation is the
-# *whole* dict, so a row pins both what is sent and what is left out.
+# *whole* pair list, so a row pins what is sent, in what order, and what
+# is left out.
 #
 # The cross-transport version of this contract — the same markup shapes driven
 # through every transport against a vanilla-browser oracle — lives in
 # tests/form_conformance/.
 
-_FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
+_FORM_CASES: list[tuple[str, str, Selector | None, list[tuple[str, str]]]] = [
     # --- checkboxes: only checked ones submit, defaulting to "on" ---------
     (
         "unchecked checkbox is omitted",
         '<input name="cb" type="checkbox" value="true"/>',
         None,
-        {},
+        [],
     ),
     (
         "checked checkbox submits its value",
         '<input name="cb" type="checkbox" value="yes" checked/>',
         None,
-        {"cb": "yes"},
+        [("cb", "yes")],
     ),
     (
         "checked checkbox without a value submits 'on'",
         '<input name="cb" type="checkbox" checked/>',
         None,
-        {"cb": "on"},
+        [("cb", "on")],
     ),
     (
         "unchecked checkbox without a value is omitted",
         '<input name="cb" type="checkbox"/>',
         None,
-        {},
+        [],
     ),
     (
         "same-named checkboxes submit only the checked one",
         '<input name="cb" type="checkbox" value="a"/>'
         '<input name="cb" type="checkbox" value="b" checked/>',
         None,
-        {"cb": "b"},
+        [("cb", "b")],
     ),
     (
         "checkbox group submits every checked box as a repeated key",
@@ -439,14 +440,14 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
         '<input name="court" type="checkbox" value="ca2"/>'
         '<input name="court" type="checkbox" value="ca3" checked/>',
         None,
-        {"court": ["ca1", "ca3"]},
+        [("court", "ca1"), ("court", "ca3")],
     ),
     # --- radios: same rules, but at most one is checked -------------------
     (
         "checked radio without a value submits 'on'",
         '<input name="choice" type="radio" checked/>',
         None,
-        {"choice": "on"},
+        [("choice", "on")],
     ),
     (
         "radio group submits only the checked radio",
@@ -454,7 +455,7 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
         '<input name="choice" type="radio" value="b" checked/>'
         '<input name="choice" type="radio" value="c"/>',
         None,
-        {"choice": "b"},
+        [("choice", "b")],
     ),
     # --- <select> ---------------------------------------------------------
     (
@@ -466,7 +467,7 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
         '<option value="civil">Civil</option>'
         "</select>",
         None,
-        {"case_type": ""},
+        [("case_type", "")],
     ),
     (
         "option with no value attribute submits its label, per spec",
@@ -474,7 +475,7 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
         "<option selected>News</option><option>Blog</option>"
         "</select>",
         None,
-        {"category": "News"},
+        [("category", "News")],
     ),
     (
         "select multiple submits every selected option",
@@ -484,7 +485,7 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
         '<option value="ca3" selected>Third</option>'
         "</select>",
         None,
-        {"court": ["ca1", "ca3"]},
+        [("court", "ca1"), ("court", "ca3")],
     ),
     (
         "select multiple with nothing selected contributes nothing",
@@ -492,7 +493,7 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
         '<option value="ca1">First</option><option value="ca2">Second</option>'
         "</select>",
         None,
-        {"q": "bees"},
+        [("q", "bees")],
     ),
     # --- submit controls --------------------------------------------------
     (
@@ -502,7 +503,7 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
         _Q + '<input type="submit" name="action" value="search"/>'
         '<input type="submit" name="action_clear" value="clear"/>',
         None,
-        {"q": "bees", "action": "search"},
+        [("q", "bees"), ("action", "search")],
     ),
     (
         # An input submit's id has to be captured (not just a <button>'s) or
@@ -510,7 +511,7 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
         "submit_selector '#id' activates an input submit",
         _Q + _TWO_ID_SUBMITS,
         CSS("#btn_clear"),
-        {"q": "bees", "action": "clear"},
+        [("q", "bees"), ("action", "clear")],
     ),
     (
         # The Playwright transport runs the raw selector against the DOM, so
@@ -519,13 +520,13 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
         "submit_selector resolves a css value predicate",
         _Q + _TWO_SUBMITS,
         CSS('input[value="clear"]'),
-        {"q": "bees", "action": "clear"},
+        [("q", "bees"), ("action", "clear")],
     ),
     (
         "submit_selector resolves an xpath value predicate",
         _Q + _TWO_SUBMITS,
         XPath('.//input[@value="clear"]'),
-        {"q": "bees", "action": "clear"},
+        [("q", "bees"), ("action", "clear")],
     ),
     (
         # data= can add a key but cannot remove a wrongly-included button, so
@@ -534,19 +535,19 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
         _Q + '<input type="submit" name="search" value="Search"/>'
         '<input type="submit" name="clear" value="Clear"/>',
         CSS('[name="clear"]'),
-        {"q": "bees", "clear": "Clear"},
+        [("q", "bees"), ("clear", "Clear")],
     ),
     (
         "an unresolvable submit_selector falls back to the first submit",
         _Q + _TWO_SUBMITS,
         XPath("(.//input[@type='submit'])[2]"),
-        {"q": "bees", "action": "search"},
+        [("q", "bees"), ("action", "search")],
     ),
     (
         "a named <button> is an implicit type=submit",
         _Q + '<button name="action" value="search">Search</button>',
         None,
-        {"q": "bees", "action": "search"},
+        [("q", "bees"), ("action", "search")],
     ),
     (
         "type=button and type=reset never contribute, either spelling",
@@ -555,7 +556,7 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
         '<input type="reset" name="reset2" value="1"/>'
         '<input type="button" name="btn" value="1"/>',
         None,
-        {"q": "bees"},
+        [("q", "bees")],
     ),
 ]
 
@@ -568,7 +569,7 @@ _FORM_CASES: list[tuple[str, str, Selector | None, dict[str, object]]] = [
 def test_form_submits_what_a_browser_would(
     controls: str,
     submit_selector: Selector | None,
-    expected: dict[str, object],
+    expected: list[tuple[str, str]],
 ):
     page = _page_from_html(
         f'<form id="f" action="/x" method="post">{controls}</form>'

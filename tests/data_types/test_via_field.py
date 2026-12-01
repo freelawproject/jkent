@@ -54,7 +54,7 @@ def test_via_form_submit_on_navigating_request():
     via = ViaFormSubmit(
         form_selector=Selector.XPath("//form[@id='search']"),
         submit_selector=".//button[@type='submit']",
-        field_data={"q": "test"},
+        field_data=[("q", "test")],
         description="Search form",
     )
 
@@ -70,7 +70,7 @@ def test_via_form_submit_on_navigating_request():
     assert isinstance(request.via, ViaFormSubmit)
     assert request.via.form_selector.value == "//form[@id='search']"
     assert request.via.form_selector.grammar == "xpath"
-    assert request.via.field_data == {"q": "test"}
+    assert request.via.field_data == [("q", "test")]
 
 
 def test_via_propagates_through_resolve_from_response():
@@ -120,7 +120,7 @@ def test_via_propagates_through_nonnavigating_request():
     via = ViaFormSubmit(
         form_selector=Selector.XPath("//form"),
         submit_selector=None,
-        field_data={},
+        field_data=[],
         description="API form",
     )
 
@@ -141,7 +141,7 @@ def test_via_propagates_through_nonnavigating_resolve():
     via = ViaFormSubmit(
         form_selector=Selector.XPath("//form[@id='filter']"),
         submit_selector=None,
-        field_data={"filter": "active"},
+        field_data=[("filter", "active")],
         description="Filter form",
     )
 
