@@ -213,6 +213,33 @@ class TestRequestOperations:
         assert await sql_manager.count_active_requests() == 0
         assert await sql_manager.count_all_requests() == 1
 
+    async def test_has_any_requests_stops_at_the_first_row(
+        self, sql_manager: SQLManager, insert_request: InsertRequest
+    ) -> None:
+        """An existence check, not a full-table ``COUNT(*)``."""
+        statements: list[str] = []
+
+        def record(
+            conn: object, cursor: object, statement: str, *args: object
+        ) -> None:
+            statements.append(statement)
+
+        sync_engine = sql_manager.engine.sync_engine
+        sa.event.listen(sync_engine, "before_cursor_execute", record)
+        try:
+            assert await sql_manager.has_any_requests() is False
+            await insert_request(
+                url="https://example.com/1", deduplication_key="1"
+            )
+            assert await sql_manager.has_any_requests() is True
+        finally:
+            sa.event.remove(sync_engine, "before_cursor_execute", record)
+
+        checks = [s for s in statements if "FROM requests" in s]
+        assert len(checks) == 2
+        assert all("count(" not in s.lower() for s in checks)
+        assert all("exists" in s.lower() for s in checks)
+
 
 class TestDedupBackstop:
     """The ON CONFLICT IGNORE constraint resolves duplicates, not errors.

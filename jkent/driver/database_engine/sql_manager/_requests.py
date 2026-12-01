@@ -7,7 +7,7 @@ import math
 from typing import TYPE_CHECKING, Final, NamedTuple
 
 import sqlalchemy as sa
-from sqlalchemy import case, func, insert, or_, select, update
+from sqlalchemy import case, exists, func, insert, or_, select, update
 from typing_extensions import override
 
 from jkent.driver.database_engine.database import execute_rowcount
@@ -749,10 +749,17 @@ class RequestQueueMixin(SQLManagerBase):
     async def has_any_requests(self) -> bool:
         """Whether the database holds any request rows at all.
 
+        An ``EXISTS`` probe, so it stops at the first row instead of
+        counting the table.
+
         Returns:
             ``True`` when at least one row exists.
         """
-        return await self.count_all_requests() > 0
+        async with self.session_factory() as session:
+            result = await session.execute(
+                select(exists().select_from(Request))
+            )
+            return bool(result.scalar())
 
     async def resolved_response_count(self, step: str) -> int:
         """Count a step's dictionary-training samples.
