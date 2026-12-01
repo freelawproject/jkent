@@ -20,6 +20,7 @@ from pydantic import ConfigDict, Field, TypeAdapter
 from jkent.common.selectors import Selector
 
 __all__ = [
+    "FieldData",
     "FieldResolver",
     "FieldValue",
     "Via",
@@ -75,6 +76,13 @@ class ViaLink(_ViaBase):
 FieldValue = str | list[str]
 FieldResolver = Callable[[], Awaitable[FieldValue]]
 
+#: A form submission as ``(name, value)`` pairs, in the order a browser sends
+#: them: document order, with a name repeated once per control that submits
+#: it. A list value submits each item at that position (a resolver may
+#: return one); an empty list submits nothing, but still says the name was
+#: overridden, so the browser transport clears its rendered controls.
+FieldData = list[tuple[str, FieldValue | FieldResolver]]
+
 
 class ViaFormSubmit(_ViaBase):
     """Describes a request produced by submitting a form.
@@ -88,9 +96,9 @@ class ViaFormSubmit(_ViaBase):
             grammar lets the driver route it to Playwright's engine without
             re-running the prefix heuristic.
         submit_selector: Selector relative to the form for the submit element.
-        field_data: Merged field values (defaults + overrides). A list value
-            means repeated keys (checkbox groups, multi-selects). A
-            :data:`FieldResolver` value is awaited at enqueue time (see
+        field_data: Merged field values (defaults + overrides) as ordered
+            :data:`FieldData` pairs, in the order the HTTP transport posts
+            them. A :data:`FieldResolver` value is awaited at enqueue time (see
             :meth:`Request.resolve_deferred_fields`) — serializing one is an
             error, which is why the driver resolves them before storing.
         description: Human-readable description of the form.
@@ -99,7 +107,7 @@ class ViaFormSubmit(_ViaBase):
     type: Literal["form_submit"] = "form_submit"
     form_selector: Selector
     submit_selector: str | None
-    field_data: dict[str, FieldValue | FieldResolver]
+    field_data: FieldData
     description: str
 
 

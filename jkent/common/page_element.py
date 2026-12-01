@@ -57,7 +57,13 @@ from jkent.common.selectors import (
 # ViaLink and ViaFormSubmit are defined in via so that Request.via can be
 # typed directly. They are imported here because the page-element API is
 # where scrapers produce them.
-from jkent.common.via import FieldResolver, FieldValue, ViaFormSubmit, ViaLink
+from jkent.common.via import (
+    FieldData,
+    FieldResolver,
+    FieldValue,
+    ViaFormSubmit,
+    ViaLink,
+)
 from jkent.contracts import ensure, require
 
 # A ``submit_selector`` picks the activated submit control. We resolve it
@@ -212,6 +218,64 @@ def _merge_override(
     return resolved
 
 
+def _merge_overrides(
+    defaults: list[tuple[str, str]],
+    overrides: Mapping[str, str | list[str | None] | FieldResolver],
+) -> FieldData:
+    """Lay ``Form.submit(data=)`` overrides over the rendered defaults.
+
+    An overridden name's values take its controls' document positions in
+    turn (see :func:`_merge_override` for what the values are): a control
+    past the last value submits nothing, and values past the last control
+    follow it. A scalar or resolver is one value; an override with no values
+    at all stays as an empty list at the name's first position, so the
+    browser transport still clears the name's rendered controls. A name no
+    control carries is appended after the rendered fields.
+
+    Args:
+        defaults: The rendered ``(name, value)`` pairs, in document order.
+        overrides: The caller's overrides by plain field name.
+
+    Returns:
+        The merged pairs, in the order the HTTP transport posts them.
+    """
+    rendered: dict[str, list[str]] = {}
+    for name, value in defaults:
+        rendered.setdefault(name, []).append(value)
+    replacements: dict[str, list[str | FieldResolver]] = {}
+    for name, override in overrides.items():
+        merged = _merge_override(rendered.get(name), override)
+        replacements[name] = (
+            [*merged] if isinstance(merged, list) else [merged]
+        )
+
+    def placed(name: str, values: list[str | FieldResolver]) -> FieldData:
+        if not values:
+            return [(name, [])]
+        return [(name, value) for value in values]
+
+    out: FieldData = []
+    seen: dict[str, int] = {}
+    for name, value in defaults:
+        if name not in replacements:
+            out.append((name, value))
+            continue
+        values = replacements[name]
+        position = seen.get(name, 0)
+        seen[name] = position + 1
+        if position == 0:
+            # An override with no values still marks the name here.
+            out.extend(placed(name, values[:1]))
+        elif position < len(values):
+            out.append((name, values[position]))
+        if seen[name] == len(rendered[name]):
+            out.extend((name, surplus) for surplus in values[position + 1 :])
+    for name, values in replacements.items():
+        if name not in rendered:
+            out.extend(placed(name, values))
+    return out
+
+
 @dataclass(frozen=True)
 class Form:
     """Represents an HTML <form> element with its fields and submission details.
@@ -326,38 +390,24 @@ class Form:
             Request with the form's action as URL, method as HTTP method,
             and via set to ViaFormSubmit for Playwright replay.
         """
-        # Merge field defaults with overrides. Repeated names (checkbox
-        # groups, multi-selects) accumulate into a list — the HTTPX2 transport
-        # encodes a list value as repeated keys, like a browser does.
         # The engine-prefixed string form: what the transport resolves and
         # what the via stores.
         submit_string = _normalize_submit_selector(submit_selector)
         activated_submit = self._activated_submit(submit_string)
-        defaults: dict[str, str | list[str]] = {}
-        for field in self.fields:
-            if (
-                field.field_type in ("submit", "image")
-                and field is not activated_submit
-            ):
-                # A browser submits only the activated submit control's
-                # name/value, not every submit button in the form.
-                continue
-            value = field.value or ""
-            existing = defaults.get(field.name)
-            if existing is None:
-                defaults[field.name] = value
-            elif isinstance(existing, list):
-                existing.append(value)
-            else:
-                defaults[field.name] = [existing, value]
-        field_data: dict[str, FieldValue | FieldResolver] = {}
-        field_data.update(defaults)
-        if data:
-            for key, override in data.items():
-                name = _normalize_selector_key(key)
-                field_data[name] = _merge_override(
-                    defaults.get(name), override
-                )
+        # One pair per submitting control, in document order. A browser
+        # submits only the activated submit control's name/value, not every
+        # submit button in the form.
+        defaults = [
+            (field.name, field.value or "")
+            for field in self.fields
+            if field.field_type not in ("submit", "image")
+            or field is activated_submit
+        ]
+        by_name = {
+            _normalize_selector_key(key): override
+            for key, override in (data or {}).items()
+        }
+        field_data = _merge_overrides(defaults, by_name)
 
         # Create request based on method
         method_enum = (
