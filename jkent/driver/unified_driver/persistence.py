@@ -9,8 +9,9 @@ result storage methods), both re-exported here.
 from __future__ import annotations
 
 import logging
+from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from jkent.common.exceptions import TransientException
 from jkent.driver.database_engine.errors import error_message
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class ErrorSink(Protocol):
+class ErrorSink(ABC):
     """Where a worker reports that something went wrong.
 
     One seam for the whole failure surface, so a caller cannot report half
@@ -45,6 +46,7 @@ class ErrorSink(Protocol):
     where it runs.
     """
 
+    @abstractmethod
     async def request_failed(
         self,
         request_id: int,
@@ -53,8 +55,8 @@ class ErrorSink(Protocol):
         request_url: str | None = None,
     ) -> None:
         """Mark ``request_id`` failed and file ``exc`` against it."""
-        ...
 
+    @abstractmethod
     async def record(
         self,
         exc: Exception,
@@ -66,10 +68,9 @@ class ErrorSink(Protocol):
 
         ``request_id`` is None for errors raised outside a request.
         """
-        ...
 
 
-class RowOnlyErrorSink:
+class RowOnlyErrorSink(ErrorSink):
     """The :class:`ErrorSink` for a worker with no run behind it.
 
     Marks the request row failed so the queue's accounting stays honest, and
@@ -129,7 +130,7 @@ class RowOnlyErrorSink:
         )
 
 
-class ErrorBudget:
+class ErrorBudget(ErrorSink):
     """The run's :class:`ErrorSink`: files every error and meters the budget.
 
     Every terminal worker failure funnels through :meth:`request_failed`,
