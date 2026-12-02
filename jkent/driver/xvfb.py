@@ -38,10 +38,10 @@ from __future__ import annotations
 
 import logging
 import os
+import select
 import subprocess
 import sys
 import time
-from pathlib import Path
 from shutil import which
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
@@ -56,11 +56,8 @@ logger = logging.getLogger(__name__)
 # — the display's dimensions are visible to the page as ``screen.width/height``.
 DEFAULT_GEOMETRY = "1920x1080x24"
 
-# Display numbers to hunt through. Starts well above :0 (a developer's real
-# session) and above :99 (the container entrypoint's shared display), so an
-# allocation never collides with either.
-_SEARCH_START = 101
-_SEARCH_END = 400
+# How long Xvfb gets to bind a display and report it ready.
+_START_TIMEOUT_S = 10.0
 
 # Which display each browser context is on. Keyed weakly so a closed context
 # does not pin its entry, and deliberately *not* stored in ``os.environ``:
@@ -95,17 +92,10 @@ def display_for(context: BrowserContext | None) -> str | None:
 def supported() -> bool:
     """Whether a private display can be allocated here.
 
-    Needs Xvfb to run the server and xdpyinfo (``x11-utils``, packaged
-    separately) to tell when it is ready.
-
     Returns:
-        Whether both binaries are present on a Linux host.
+        Whether this is a Linux host with Xvfb on ``PATH``.
     """
-    return (
-        sys.platform.startswith("linux")
-        and which("Xvfb") is not None
-        and which("xdpyinfo") is not None
-    )
+    return sys.platform.startswith("linux") and which("Xvfb") is not None
 
 
 class XvfbDisplay:
@@ -138,8 +128,10 @@ class XvfbDisplay:
         Blocking: spawns a process and waits for the server to accept
         connections. Call it off the event loop (``asyncio.to_thread``).
 
-        Racy by nature — another process can take a display number between our
-        check and our spawn — so a failed number is skipped rather than fatal.
+        Xvfb picks the number itself (``-displayfd``): it binds the first
+        free one and writes it back once it is ready for clients. Binding is
+        what reserves a number, so two servers starting at once cannot end
+        up on the same display, as they could if we chose a number first.
 
         One display per ``XvfbDisplay`` is all that is supported for now: a
         second ``start()`` before :meth:`stop` raises.
@@ -149,8 +141,8 @@ class XvfbDisplay:
 
         Raises:
             RuntimeError: if this display is already started, Xvfb is
-                unavailable, or no display number in the search range is
-                free.
+                unavailable, or the server exits or stays silent for
+                ``_START_TIMEOUT_S`` without reporting a display.
         """
         if self._proc is not None:
             raise RuntimeError(
@@ -161,76 +153,49 @@ class XvfbDisplay:
             raise RuntimeError(
                 "Xvfb is unavailable (needs Linux + Xvfb on PATH)"
             )
-        for number in range(_SEARCH_START, _SEARCH_END):
-            display = f":{number}"
-            # Xvfb refuses to start on a number already locked; skipping the
-            # obvious ones first keeps the common case to a single spawn.
-            if Path(f"/tmp/.X{number}-lock").exists():  # X's own path
-                continue
-            proc = subprocess.Popen(  # fixed argv, no shell
-                [
-                    "Xvfb",
-                    display,
-                    "-screen",
-                    "0",
-                    self._geometry,
-                    "-nolisten",
-                    "tcp",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+        read_fd, write_fd = os.pipe()
+        try:
             try:
-                ready = self._wait_ready(proc, display)
-            except BaseException:
-                proc.kill()
-                proc.wait(timeout=5)
-                raise
-            if ready:
-                self._proc = proc
-                self._display = display
-                logger.info(
-                    "Allocated virtual display %s (%s) for a camoufox browser",
-                    display,
-                    self._geometry,
+                proc = subprocess.Popen(  # fixed argv, no shell
+                    [
+                        "Xvfb",
+                        "-displayfd",
+                        str(write_fd),
+                        "-screen",
+                        "0",
+                        self._geometry,
+                        "-nolisten",
+                        "tcp",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    pass_fds=(write_fd,),
                 )
-                return display
-            proc.kill()
-            proc.wait(timeout=5)
-        raise RuntimeError(
-            f"No free X display in :{_SEARCH_START}-:{_SEARCH_END}"
-        )
-
-    def _wait_ready(
-        self,
-        proc: subprocess.Popen[bytes],
-        display: str,
-        timeout_s: float = 10.0,
-    ) -> bool:
-        """Whether the server came up and answers queries.
-
-        Args:
-            proc: The spawned Xvfb process.
-            display: The display number it was given.
-            timeout_s: How long to keep probing before giving up.
-
-        Returns:
-            Whether the server answered a query before the timeout.
-        """
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                return False  # died — number was probably taken
-            probe = subprocess.run(  # fixed argv, no shell
-                ["xdpyinfo", "-display", display],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
+            finally:
+                # Only the child's copy stays open, so end-of-file on the
+                # read side means the server exited.
+                os.close(write_fd)
+            try:
+                display = _read_display(read_fd, _START_TIMEOUT_S)
+            except BaseException:
+                _kill(proc)
+                raise
+        finally:
+            os.close(read_fd)
+        if display is None:
+            _kill(proc)
+            raise RuntimeError(
+                "Xvfb did not report a display within "
+                f"{_START_TIMEOUT_S}s (exit status {proc.returncode})"
             )
-            if probe.returncode == 0:
-                return True
-            time.sleep(0.1)
-        return False
+        self._proc = proc
+        self._display = display
+        logger.info(
+            "Allocated virtual display %s (%s) for a camoufox browser",
+            display,
+            self._geometry,
+        )
+        return display
 
     def stop(self) -> None:
         """Terminate the server. Safe to call twice, and never raises."""
@@ -250,6 +215,39 @@ class XvfbDisplay:
             logger.debug("Xvfb %s teardown failed", display, exc_info=True)
         else:
             logger.debug("Stopped virtual display %s", display)
+
+
+def _read_display(fd: int, timeout_s: float) -> str | None:
+    """The display Xvfb writes to its ``-displayfd`` pipe, once it is ready.
+
+    Args:
+        fd: The read end of the pipe.
+        timeout_s: How long to wait for the full line.
+
+    Returns:
+        The display name, e.g. ``":137"``, or ``None`` if the server closed
+        the pipe (it exited) or did not finish the line in time.
+    """
+    deadline = time.monotonic() + timeout_s
+    line = b""
+    while not line.endswith(b"\n"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        readable, _, _ = select.select([fd], (), (), remaining)
+        if not readable:
+            return None
+        chunk = os.read(fd, 16)
+        if not chunk:
+            return None
+        line += chunk
+    return f":{int(line)}"
+
+
+def _kill(proc: subprocess.Popen[bytes]) -> None:
+    """Kill a server that never became ready and reap it."""
+    proc.kill()
+    proc.wait(timeout=5)
 
 
 def env_for(display: str) -> dict[str, str]:
