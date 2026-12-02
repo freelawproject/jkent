@@ -707,6 +707,42 @@ async def test_open_with_restored_rows_skips_the_seed_check(
     assert checks == []
 
 
+async def test_a_refused_open_writes_nothing(tmp_path: Path) -> None:
+    """An open refused for another scraper's database leaves that run as
+    it found it: still RUNNING, its in-progress rows still in progress."""
+    db_path = tmp_path / "run.db"
+    engine, session_factory = await init_database(db_path)
+    try:
+        owner = SQLManager(engine, session_factory)
+        await owner.init_run_metadata(
+            scraper_name="elsewhere:Owner",
+            scraper_version=None,
+            num_workers=1,
+            max_backoff_time=1.0,
+        )
+        await owner.update_run_status_running()
+        await _seed_in_progress(owner)
+    finally:
+        await engine.dispose()
+
+    run = _make_run(db_path)
+    with pytest.raises(ValueError, match="belongs to scraper"):
+        await run.open()
+
+    engine, session_factory = await init_database(db_path)
+    try:
+        db = SQLManager(engine, session_factory)
+        metadata = await db.get_run_metadata()
+        assert metadata is not None
+        assert (metadata.status, metadata.ended_at) == (
+            RunStatus.RUNNING,
+            None,
+        )
+        assert await _status_counts(db) == {"in_progress": 1}
+    finally:
+        await engine.dispose()
+
+
 # --- Retrying a run that failed before seeding ---------------------------
 
 
