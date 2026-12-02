@@ -1095,6 +1095,12 @@ class TestReCaptchaAutoSolve:
     # page's g-recaptcha-response textarea and then call the page's callback,
     # in one task. The token lands a beat after the anchor iframe checks its
     # box, which is the gap the handler must not return into.
+    #
+    # api.js mounts the challenge bframe at render time, long before any
+    # challenge, inside a body-level bubble it keeps hidden until it has one
+    # to show. ``HIDDEN_BUBBLE`` is that container's style as captured on a
+    # live page (juriscraper's calag_example.html); the others each keep only
+    # one of its three hiding properties.
     PARENT = """
     <html><body>
       <div class="g-recaptcha"></div>
@@ -1107,8 +1113,15 @@ class TestReCaptchaAutoSolve:
           document.getElementById("out").textContent = "callback ran";
         });
       </script>
+      <div style="position: absolute; z-index: 2000000000; %s">
+        <div style="position: relative;">
+          <iframe src="https://www.google.com/recaptcha/api2/bframe?k=x"
+                  style="width: 100%%; height: 100%%;"></iframe>
+        </div>
+      </div>
     </body></html>
     """
+    HIDDEN_BUBBLE = "opacity: 0; visibility: hidden; left: 0px; top: -10000px;"
     ANCHOR = """
     <html><body>
       <div id="recaptcha-anchor" style="width:30px;height:30px"
@@ -1117,9 +1130,25 @@ class TestReCaptchaAutoSolve:
       </div>
     </body></html>
     """
+    # A live challenge document: the audio button is there to be clicked,
+    # so only the bubble's hiding tells the handler not to.
+    BFRAME = """
+    <html><body>
+      <button id="recaptcha-audio-button">audio</button>
+    </body></html>
+    """
 
+    @pytest.mark.parametrize(
+        "bubble",
+        [
+            pytest.param(HIDDEN_BUBBLE, id="captured"),
+            pytest.param("visibility: hidden;", id="visibility-only"),
+            pytest.param("opacity: 0;", id="opacity-only"),
+            pytest.param("left: 0px; top: -10000px;", id="offscreen-only"),
+        ],
+    )
     async def test_returns_after_the_page_callback_not_the_checkmark(
-        self,
+        self, bubble: str
     ) -> None:
         async with async_playwright() as p:
             try:
@@ -1130,11 +1159,16 @@ class TestReCaptchaAutoSolve:
                 page = await browser.new_page()
 
                 async def _serve(route: Route) -> None:
-                    anchor = "recaptcha" in route.request.url
+                    url = route.request.url
+                    body = (
+                        self.ANCHOR
+                        if "anchor" in url
+                        else self.BFRAME
+                        if "bframe" in url
+                        else self.PARENT % bubble
+                    )
                     await route.fulfill(
-                        status=200,
-                        content_type="text/html",
-                        body=self.ANCHOR if anchor else self.PARENT,
+                        status=200, content_type="text/html", body=body
                     )
 
                 await page.route("**/*", _serve)

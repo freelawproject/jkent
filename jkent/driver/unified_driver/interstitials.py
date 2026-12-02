@@ -306,9 +306,7 @@ class ReCaptchaHandler(InterstitialHandler):
             return "solved"
 
         async def _wait_for_bframe() -> str:
-            await page.locator(
-                "iframe[src*='google.com/recaptcha'][src*='bframe']"
-            ).wait_for(state="attached", timeout=10_000)
+            await page.wait_for_function(self._BFRAME_SHOWN_JS, timeout=10_000)
             return "challenge"
 
         # A challenge (or neither, e.g. both timed out) falls through to the
@@ -356,6 +354,27 @@ class ReCaptchaHandler(InterstitialHandler):
         )
         await self._await_page_callback(page)
         logger.info("reCAPTCHA solved successfully")
+
+    # True once a challenge is on screen. api.js mounts the bframe at render
+    # time, before any challenge, inside a body-level bubble it hides with
+    # ``visibility: hidden; opacity: 0; top: -10000px`` until it has one to
+    # show; so attachment says nothing. Judged from the parent document,
+    # because the bubble's styles do not reach into the bframe's own
+    # document: its contents read as visible either way. All three
+    # properties are checked, not Playwright's ``visible`` state, which
+    # ignores opacity and position and would rest on visibility alone.
+    _BFRAME_SHOWN_JS = """() => Array.from(document.querySelectorAll(
+        "iframe[src*='google.com/recaptcha'][src*='bframe']"
+    )).some((frame) => {
+        if (getComputedStyle(frame).visibility !== "visible") return false;
+        for (let node = frame; node; node = node.parentElement) {
+            if (parseFloat(getComputedStyle(node).opacity) === 0) return false;
+        }
+        const box = frame.getBoundingClientRect();
+        return box.width > 0 && box.height > 0
+            && box.bottom + window.scrollY > 0
+            && box.right + window.scrollX > 0;
+    })"""
 
     # Non-empty once the widget has handed the page its token. api.js writes
     # the token and calls the page's data-callback in the same task, so a set
