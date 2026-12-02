@@ -8,7 +8,8 @@ driver-selection answer.
 interstitial handler — and :data:`BROWSERS` holds one row per browser (profile
 directory name, engine key). :class:`ResolvedRequirements` reads both and is
 the single answer every caller consumes: transport selection, browser-profile
-resolution, engine construction, and interstitial-handler wiring.
+resolution, engine construction (including whether it must run headed), and
+interstitial-handler wiring.
 
 Adding a requirement is one row in :data:`REQUIREMENTS`; the table is checked
 against the enum at import, so a new member with no row fails loudly instead
@@ -89,6 +90,10 @@ class RequirementSpec:
         interstitial: The requirement contributes an interstitial handler.
             :mod:`~jkent.driver.unified_driver.interstitials` registers a
             factory per such requirement and checks the two agree at import.
+        needs_headed: The requirement needs a browser window, so a display
+            (Xvfb in the container). The bootstrapper's transport defaults
+            such a scraper headed and refuses a headless that still resolves
+            (passed explicitly or set by the browser profile).
         exclusive_with: Requirements that cannot be declared alongside this
             one. Checked symmetrically, so only one side needs the entry.
     """
@@ -96,14 +101,15 @@ class RequirementSpec:
     needs_browser: bool = False
     browser: BrowserChoice | None = None
     interstitial: bool = False
+    needs_headed: bool = False
     exclusive_with: frozenset[DriverRequirement] = frozenset()
 
     def __post_init__(self) -> None:
         """Reject a row that selects a browser without needing one.
 
         Raises:
-            ValueError: If ``browser`` or ``interstitial`` is set without
-                ``needs_browser``.
+            ValueError: If ``browser``, ``interstitial`` or ``needs_headed``
+                is set without ``needs_browser``.
         """
         if self.browser is not None and not self.needs_browser:
             raise ValueError(
@@ -115,6 +121,11 @@ class RequirementSpec:
                 "RequirementSpec contributes an interstitial handler but is "
                 "not marked needs_browser: an interstitial handler only runs "
                 "on a live browser page"
+            )
+        if self.needs_headed and not self.needs_browser:
+            raise ValueError(
+                "RequirementSpec needs a headed browser but is not marked "
+                "needs_browser"
             )
 
 
@@ -138,10 +149,13 @@ REQUIREMENTS: Final[dict[DriverRequirement, RequirementSpec]] = {
         interstitial=True,
         exclusive_with=frozenset({DriverRequirement.CHROME_ALIKE}),
     ),
+    # Headed: the challenge clears only to a real OS click (xdotool), which
+    # needs a window. RCAP_HANDLER's audio path works headless.
     DriverRequirement.CFCAP_HANDLER: RequirementSpec(
         needs_browser=True,
         browser="camoufox",
         interstitial=True,
+        needs_headed=True,
         exclusive_with=frozenset({DriverRequirement.CHROME_ALIKE}),
     ),
     DriverRequirement.H11_HEADER_FIXES: RequirementSpec(),
@@ -202,6 +216,8 @@ class ResolvedRequirements:
         engine: Engine key for :attr:`browser`, or ``None``.
         interstitials: Requirements contributing an interstitial handler, in
             declaration order.
+        headed: Requirements that need a headed browser, in declaration
+            order; empty when headless is fine.
     """
 
     requirements: frozenset[DriverRequirement]
@@ -210,6 +226,7 @@ class ResolvedRequirements:
     profile_name: str | None
     engine: Literal["camoufox", "playwright"] | None
     interstitials: tuple[DriverRequirement, ...]
+    headed: tuple[DriverRequirement, ...]
 
     @classmethod
     def of(cls, scraper: BaseScraper[Any] | None) -> ResolvedRequirements:
@@ -289,6 +306,7 @@ class ResolvedRequirements:
             interstitials=tuple(
                 r for r in ordered if REQUIREMENTS[r].interstitial
             ),
+            headed=tuple(r for r in ordered if REQUIREMENTS[r].needs_headed),
         )
 
     def __contains__(self, req: object) -> bool:
