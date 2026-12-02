@@ -8,7 +8,9 @@ and the focus / OS-click guards.
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -887,6 +889,82 @@ class TestCloudflareOSClick:
         assert [c[0] for c in calls].count("click") == (
             CloudflareHandler._OS_CLICK_ATTEMPTS
         )
+
+
+class TestRunXdotool:
+    """The xdotool child never outlives the call that started it."""
+
+    @pytest.fixture
+    def hung_xdotool(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Path:
+        """An ``xdotool`` on ``$PATH`` that hangs, like a stuck ``--sync``.
+
+        Returns:
+            The file the child writes its pid to once it is running.
+        """
+        pidfile = tmp_path / "pid"
+        script = tmp_path / "xdotool"
+        script.write_text(f"#!/bin/sh\necho $$ > {pidfile}\nexec sleep 30\n")
+        script.chmod(0o755)
+        monkeypatch.setenv(
+            "PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}"
+        )
+        return pidfile
+
+    @staticmethod
+    async def _child_pid(pidfile: Path) -> int:
+        while not pidfile.exists() or not pidfile.read_text().strip():
+            await asyncio.sleep(0.01)
+        return int(pidfile.read_text())
+
+    @staticmethod
+    def _gone(pid: int) -> bool:
+        """Whether ``pid`` is neither running nor an unreaped zombie."""
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    async def test_cancelled_call_kills_and_reaps_the_child(
+        self, hung_xdotool: Path
+    ) -> None:
+        """Worker tasks are cancelled at pool shutdown; the child goes too."""
+        task = asyncio.create_task(
+            CloudflareHandler()._run_xdotool(
+                ":99", "mousemove", "--sync", "1", "1"
+            )
+        )
+        pid = await asyncio.wait_for(self._child_pid(hung_xdotool), 5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert self._gone(pid)
+
+    async def test_timed_out_call_kills_and_reaps_the_child(
+        self, hung_xdotool: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            CloudflareHandler, "_OS_CLICK_SUBPROCESS_TIMEOUT_S", 0.3
+        )
+        # The pid from the spawn itself: under load the timeout can land
+        # before the script has written its own.
+        spawn = asyncio.create_subprocess_exec
+        pids: list[int] = []
+
+        async def _spawn(
+            *args: Any, **kwargs: Any
+        ) -> asyncio.subprocess.Process:
+            proc = await spawn(*args, **kwargs)
+            pids.append(proc.pid)
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn)
+        handler = CloudflareHandler()
+        assert await handler._run_xdotool(":99", "click", "1") is False
+        (pid,) = pids
+        assert self._gone(pid)
 
 
 class TestCloudflareConcurrentOSClick:
