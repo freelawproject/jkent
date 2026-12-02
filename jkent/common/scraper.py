@@ -692,6 +692,12 @@ class BaseScraper(Generic[ScraperReturnType]):
             for method, info in self._list_entry_info()
         }
 
+        # Each seeding starts its templates over: a scraper seeded a second
+        # time, as when a failed open is retried, would otherwise speculate
+        # every template twice.
+        templates: dict[str, list[Speculative]] = {}
+        self._speculation_templates = templates
+
         for invocation in params:
             for func_name, kwargs_dict in invocation.items():
                 if func_name not in entry_map:
@@ -705,14 +711,10 @@ class BaseScraper(Generic[ScraperReturnType]):
                 if meta.speculative:
                     # Store the validated Speculative model instance as a
                     # template for the driver.
-                    if not hasattr(self, "_speculation_templates"):
-                        self._speculation_templates: dict[
-                            str, list[Speculative]
-                        ] = {}
-                    if func_name not in self._speculation_templates:
-                        self._speculation_templates[func_name] = []
+                    if func_name not in templates:
+                        templates[func_name] = []
                     assert meta.speculative_param is not None
-                    self._speculation_templates[func_name].append(
+                    templates[func_name].append(
                         validated_kwargs[meta.speculative_param]
                     )
                 else:

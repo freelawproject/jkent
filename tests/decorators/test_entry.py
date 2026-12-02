@@ -411,6 +411,18 @@ class TestInitialSeed:
         assert templates[0].record_id == 50
         assert templates[1].record_id == 100
 
+    def test_seeding_again_replaces_speculative_templates(self):
+        """A second seeding does not add to the first one's templates."""
+        scraper = SimpleScraper()
+        for _ in range(2):
+            list(
+                scraper.initial_seed(
+                    [{"fetch_by_id": {"rid": {"record_id": 50, "gap": 5}}}]
+                )
+            )
+        templates = scraper._speculation_templates["fetch_by_id"]
+        assert len(templates) == 1
+
     def test_basemodel_param_dispatch(self):
         scraper = SimpleScraper()
         requests = list(
