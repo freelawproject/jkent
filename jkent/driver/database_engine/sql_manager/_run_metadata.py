@@ -11,6 +11,7 @@ from sqlalchemy import func, select, update
 
 from jkent.common.serialization import (
     JsonColumn,
+    dump_json,
     dump_json_or_none,
     parse_json_column,
 )
@@ -26,6 +27,8 @@ from jkent.driver.database_engine.sql_manager._types import RowModel
 from jkent.driver.database_engine.timestamps import now
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
@@ -55,8 +58,9 @@ FinalRunStatus: TypeAlias = Literal[
 class RunMetadataRecord(RowModel):
     """The run's metadata row, as :meth:`get_run_metadata` returns it.
 
-    ``seed_params_json`` comes back decoded as ``seed_params``; ``None``
-    where nothing was stored.
+    ``seed_params_json`` comes back decoded as ``seed_params``, and
+    ``rate_limit_lanes_json`` as ``rate_limit_lanes``; ``None`` where
+    nothing was stored.
     """
 
     scraper_name: str
@@ -72,6 +76,12 @@ class RunMetadataRecord(RowModel):
     seed_params: Annotated[SeedParams | None, JsonColumn] = Field(
         default=None,
         validation_alias=AliasChoices("seed_params", "seed_params_json"),
+    )
+    rate_limit_lanes: Annotated[list[str] | None, JsonColumn] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "rate_limit_lanes", "rate_limit_lanes_json"
+        ),
     )
 
 
@@ -183,6 +193,33 @@ class RunMetadataMixin(SQLManagerBase):
         """
         metadata = await self.get_run_metadata()
         return metadata.seed_params if metadata is not None else None
+
+    async def get_rate_limit_lanes(self) -> list[str] | None:
+        """The rate-limit lane names this run stored, in code order.
+
+        Returns:
+            The stored lane names, or ``None`` before any were stored.
+        """
+        metadata = await self.get_run_metadata()
+        return metadata.rate_limit_lanes if metadata is not None else None
+
+    async def set_rate_limit_lanes(self, names: Sequence[str]) -> None:
+        """Store the run's rate-limit lane names, in code order.
+
+        ``requests.rate_limit`` holds an index into this list, so what a
+        stored code means is read back from here on resume; see
+        :mod:`jkent.common.rate_limits`.
+
+        Args:
+            names: Lane names indexed by code, reserved pair first.
+        """
+        async with self._write_session() as session:
+            await session.execute(
+                update(RunMetadata)
+                .where(RunMetadata.id == RUN_METADATA_ID)
+                .values(rate_limit_lanes_json=dump_json(list(names)))
+            )
+            await session.commit()
 
     @staticmethod
     async def _release_in_progress(session: AsyncSession) -> None:

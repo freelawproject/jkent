@@ -262,7 +262,15 @@ class ScrapeRun:
 
         # The scraper's rate-limit lanes: the queue stores a request's lane
         # as its code in this table, and the limiters below are one per lane.
-        rate_limits = RateLimitTable.for_scraper(self.scraper)
+        # The codes follow the lane order this run stored, which is written
+        # back before any row is (lanes declared since take fresh codes), so
+        # a resume decodes every row to the lane it was written with.
+        stored_lanes = await db.get_rate_limit_lanes()
+        rate_limits = RateLimitTable.for_scraper(
+            self.scraper, stored_names=stored_lanes
+        )
+        if stored_lanes != list(rate_limits.names):
+            await db.set_rate_limit_lanes(rate_limits.names)
         queue = RequestQueue(db, rate_limits=rate_limits)
         seeder = Seeder(self.scraper, queue, db)
         # Rows an interrupted run left in progress go back to pending on
