@@ -32,6 +32,7 @@ import re
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
+from urllib.parse import urlsplit
 
 from playwright.async_api import (
     Error as PlaywrightError,
@@ -94,6 +95,7 @@ if TYPE_CHECKING:
         Download,
         Frame,
         Page,
+        Route,
     )
     from playwright.async_api import (
         Request as PlaywrightRequest,
@@ -192,6 +194,33 @@ def _is_inline_file(resp: PlaywrightResponse, main_frame: Frame) -> bool:
         and resp.request.is_navigation_request()
         and not ctype.startswith(_PAGE_CONTENT_TYPES)
     )
+
+
+#: The port a browser leaves out of a URL, by scheme.
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin_pattern(url: str) -> re.Pattern[str]:
+    """Match the URLs on ``url``'s origin, spelled as a browser spells them.
+
+    A browser lowercases the scheme and host and drops a default port; a
+    regex, unlike a callable, is matched without a round trip to Python for
+    every other URL.
+
+    Args:
+        url: A URL on the origin to match.
+
+    Returns:
+        A pattern matching every URL on that origin and no other.
+    """
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    if parts.port is not None and parts.port != _DEFAULT_PORTS.get(scheme):
+        host = f"{host}:{parts.port}"
+    return re.compile(f"^{re.escape(f'{scheme}://{host}')}/")
 
 
 def _is_download_abort(exc: PlaywrightError) -> bool:
@@ -378,8 +407,9 @@ class PlaywrightTransport(Transport[WorkerPage]):
         # What a request without its own timeout waits, on every wait this
         # transport performs (navigation, via click, download, await).
         self._timeout = DEFAULT_TIMEOUT_S if timeout is None else timeout
-        # Baseline headers for every request — the same merge httpx does, so
-        # a browser scraper's wire headers match its HTTP twin's.
+        # Baseline headers for every request, sent to its own origin — the
+        # same merge httpx does, so a browser scraper's wire headers match
+        # its HTTP twin's.
         self._default_headers = dict(
             getattr(scraper, "default_headers", None) or {}
         )
@@ -726,7 +756,7 @@ class PlaywrightTransport(Transport[WorkerPage]):
         timeout_ms = self._timeout_ms(request.request.timeout)
         goto_kwargs: dict[str, Any] = {"timeout": timeout_ms}
 
-        await self._apply_request_headers(page, request)
+        remove_headers = await self._apply_request_headers(page, request)
 
         # Capture a navigation/await timeout but keep going to snapshot the
         # (partial) DOM below, for debugging.
@@ -851,6 +881,7 @@ class PlaywrightTransport(Transport[WorkerPage]):
             timeout_error = exc
         finally:
             page.remove_listener("response", _on_response)
+            await remove_headers()
         if len(documents) > prior_documents:
             nav_status = documents[-1].status
         if timeout_error is not None:
@@ -1174,7 +1205,13 @@ class PlaywrightTransport(Transport[WorkerPage]):
             The staged archive stream.
         """
         with handle.capture_paused():
-            return await self._download_archive(handle.page, queued)
+            remove_headers = await self._apply_request_headers(
+                handle.page, queued.request
+            )
+            try:
+                return await self._download_archive(handle.page, queued)
+            finally:
+                await remove_headers()
 
     async def _download_archive(
         self, page: Page, queued: QueuedRequest
@@ -1210,7 +1247,6 @@ class PlaywrightTransport(Transport[WorkerPage]):
                     kind=TransientKind.ARCHIVE,
                 )
 
-        await self._apply_request_headers(page, request)
         result = await self._execute_via_download(request, page)
 
         if isinstance(result, FileArchiveStream):
@@ -1277,22 +1313,33 @@ class PlaywrightTransport(Transport[WorkerPage]):
 
     async def _apply_request_headers(
         self, page: Page, request: Request
-    ) -> None:
+    ) -> Callable[[], Awaitable[None]]:
         """Put the scraper's defaults, the request's headers, and its cookies on the wire.
 
-        Extra headers are set afresh for every request, so nothing from a
-        prior request on this reused page leaks into this one. Per-request
-        cookies join the context's jar for the request's URL, so they
-        outlive the request: every worker sends them to that site from then
-        on, and ``export_cookies`` saves them for the next run. That diverges
-        from the HTTP transport, which scopes them to the one request (see
-        ``HTTPRequestParams.cookies``). A browser has no per-request
-        ``Cookie`` header, and Playwright ignores an override of it.
+        The headers go only to the request's own origin: the document,
+        same-origin redirects and the page's same-origin sub-requests, not
+        the third-party hosts it loads scripts and frames from, as the HTTP
+        transport sends nothing to those. A route on the origin adds them
+        and falls through (``fallback``), so the page's other routes still
+        see every request; the caller removes it when the request is done,
+        so nothing from it reaches the next request on this reused page. A
+        redirect to another origin still carries them: Playwright re-sends a
+        route's header overrides on every redirect hop. The route exists
+        only while there are headers to send: any route turns the browser's
+        HTTP cache off for the whole page.
+
+        Per-request cookies join the context's jar for the request's URL, so
+        they outlive the request: every worker sends them to that site from
+        then on, and ``export_cookies`` saves them for the next run. That
+        diverges from the HTTP transport, which scopes them to the one
+        request (see ``HTTPRequestParams.cookies``). A browser has no
+        per-request ``Cookie`` header, and Playwright ignores an override of
+        it.
+
+        Returns:
+            Removes the headers' route; call it once the request is done.
         """
         params = request.request
-        await page.set_extra_http_headers(
-            merge_headers(self._default_headers, params.headers)
-        )
         if params.cookies:
             # The dict literals are valid SetCookieParams; typed loosely
             # because playwright's public API does not export the TypedDict.
@@ -1301,6 +1348,36 @@ class PlaywrightTransport(Transport[WorkerPage]):
                 for name, value in params.cookies.items()
             ]
             await page.context.add_cookies(cookies)
+
+        headers = merge_headers(self._default_headers, params.headers)
+        if not headers:
+
+            async def _nothing_to_remove() -> None:
+                return None
+
+            return _nothing_to_remove
+
+        # One value per name: a header the browser set itself gives way to
+        # ours, whatever either spells it.
+        names = {name.lower() for name in headers}
+
+        async def _add_headers(route: Route) -> None:
+            sent = {
+                name: value
+                for name, value in route.request.headers.items()
+                if name.lower() not in names
+            }
+            await route.fallback(headers={**sent, **headers})
+
+        pattern = _origin_pattern(params.url)
+        await page.route(pattern, _add_headers)
+
+        async def _remove() -> None:
+            # Best-effort: a page that died mid-request has no routes left.
+            with contextlib.suppress(Exception):
+                await page.unroute(pattern, _add_headers)
+
+        return _remove
 
     async def _execute_via_download(
         self, request: Request, page: Page

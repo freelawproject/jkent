@@ -92,6 +92,7 @@ from jkent.driver.unified_driver.transport.playwright_transport import (
     PlaywrightTransport,
     ResolveTimeout,
     _is_network_error,
+    _origin_pattern,
 )
 from jkent.driver.unified_driver.wiring import RunCollaborators
 from jkent.driver.unified_driver.worker import PoolWorker
@@ -133,7 +134,7 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-    from playwright.async_api import BrowserContext, Page
+    from playwright.async_api import BrowserContext, Page, Route
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     from tests.servers import RouteHandler
@@ -2113,6 +2114,311 @@ async def test_inline_archive_prefers_the_main_frames_file() -> None:
         await t.finish_archiving(stream)
 
 
+# --- Request headers ------------------------------------------------------
+
+
+class _HeaderedScraper(_Scraper):
+    default_headers: ClassVar[dict[str, str]] = {"X-Court-Client": "jkent"}
+
+
+@pytest.fixture
+async def headered_transport(
+    require_browser: None,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[PlaywrightTransport]:
+    subject = PlaywrightTransport(
+        _HeaderedScraper(),
+        headless=True,
+        db=_sql_manager(memory_session_factory),
+    )
+    await subject.open()
+    try:
+        yield subject
+    finally:
+        await subject.aclose()
+
+
+#: ``X-Court-Client`` as each server path received it, ``None`` when absent.
+_SeenHeaders = dict[str, str | None]
+
+
+def _recording(
+    seen: _SeenHeaders, origin: str, body: str = "", content_type: str = ""
+) -> RouteHandler:
+    async def handler(request: web.Request) -> web.Response:
+        seen[f"{origin}{request.path}"] = request.headers.get("X-Court-Client")
+        return web.Response(
+            text=body,
+            content_type=content_type or "text/html",
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+    return handler
+
+
+def _redirect(seen: _SeenHeaders, origin: str, to: str) -> RouteHandler:
+    async def handler(request: web.Request) -> web.Response:
+        seen[f"{origin}{request.path}"] = request.headers.get("X-Court-Client")
+        raise web.HTTPFound(to)
+
+    return handler
+
+
+async def _resolve_url(
+    transport: PlaywrightTransport,
+    sf: async_sessionmaker[AsyncSession],
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> Response:
+    handle = await transport.acquire(0)
+    rid = await _insert_request_row(sf, url)
+    request = Request(
+        request=HTTPRequestParams(
+            method=HttpMethod.GET, url=url, headers=headers
+        ),
+        step="parse",
+    )
+    return await transport.resolve(
+        handle,
+        QueuedRequest(request=request, request_id=rid),
+        await_conditions=(
+            WaitForLoadState("load", timeout=5000),
+            WaitForSelector("#done", state="attached", timeout=5000),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("url", "matches", "misses"),
+    [
+        (
+            "HTTPS://Court.Example/a?b",
+            "https://court.example/x",
+            "https://court.example.evil/x",
+        ),
+        (
+            "https://court.example:443/a",
+            "https://court.example/x",
+            "http://court.example/x",
+        ),
+        (
+            "http://127.0.0.1:8080/a",
+            "http://127.0.0.1:8080/x",
+            "http://127.0.0.1:8081/x",
+        ),
+        ("http://[::1]:9/a", "http://[::1]:9/x", "http://[::1]/x"),
+    ],
+)
+def test_origin_pattern_matches_only_its_origin(
+    url: str, matches: str, misses: str
+) -> None:
+    pattern = _origin_pattern(url)
+    assert pattern.search(matches)
+    assert not pattern.search(misses)
+
+
+async def test_scraper_headers_reach_only_the_requests_own_origin(
+    headered_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    serve_routes: ServeRoutes,
+) -> None:
+    """Same-origin subresources and redirects get the headers; others don't.
+
+    A second local server (another port, so another origin) stands in for
+    the third-party hosts a court page loads scripts and frames from.
+    """
+    seen: _SeenHeaders = {}
+    other = await serve_routes(
+        {
+            "/s.js": _recording(seen, "other", "1;", "text/javascript"),
+            "/frame": _recording(seen, "other"),
+            "/x.json": _recording(seen, "other", "{}", "application/json"),
+        }
+    )
+    page_html = (
+        f"<html><head><script src='{other}/s.js'></script></head><body>"
+        f"<iframe src='{other}/frame'></iframe><script>"
+        f"Promise.all([fetch('/same.json'), fetch('{other}/x.json')])"
+        ".then(() => {"
+        "const d = document.createElement('div');"
+        "d.id = 'done'; document.body.appendChild(d);"
+        "});"
+        "</script></body></html>"
+    )
+    own = await serve_routes(
+        {
+            "/start": _redirect(seen, "own", "/page"),
+            "/page": _recording(seen, "own", page_html),
+            "/same.json": _recording(seen, "own", "{}", "application/json"),
+        }
+    )
+
+    await _resolve_url(
+        headered_transport, memory_session_factory, f"{own}/start"
+    )
+
+    assert seen == {
+        "own/start": "jkent",
+        "own/page": "jkent",
+        "own/same.json": "jkent",
+        "other/s.js": None,
+        "other/frame": None,
+        "other/x.json": None,
+    }
+
+
+@pytest.mark.parametrize("registered", ["before", "after"])
+async def test_scraper_headers_compose_with_other_routes(
+    headered_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    serve_routes: ServeRoutes,
+    monkeypatch: pytest.MonkeyPatch,
+    registered: str,
+) -> None:
+    """Another route that answers some requests and falls back on the rest.
+
+    What it answers never reaches the network; what it passes on still
+    gets the headers, whichever of the two routes was added first.
+    """
+    seen: _SeenHeaders = {}
+    page_html = (
+        "<html><body><script>"
+        "Promise.all([fetch('/stored.json'), fetch('/live.json')])"
+        ".then(() => {"
+        "const d = document.createElement('div');"
+        "d.id = 'done'; document.body.appendChild(d);"
+        "});"
+        "</script></body></html>"
+    )
+    base = await serve_routes(
+        {
+            "/page": _recording(seen, "own", page_html),
+            "/stored.json": _recording(seen, "own", "{}", "application/json"),
+            "/live.json": _recording(seen, "own", "{}", "application/json"),
+        }
+    )
+
+    async def answer_stored(route: Route) -> None:
+        if route.request.url.endswith("/stored.json"):
+            await route.fulfill(body="{}", content_type="application/json")
+        else:
+            await route.fallback()
+
+    handle = await headered_transport.acquire(0)
+    if registered == "before":
+        await handle.page.route("**/*", answer_stored)
+    else:
+        apply = headered_transport._apply_request_headers
+
+        async def apply_then_route(
+            page: Page, request: Request
+        ) -> Callable[[], Awaitable[None]]:
+            remove = await apply(page, request)
+            await page.route("**/*", answer_stored)
+            return remove
+
+        monkeypatch.setattr(
+            headered_transport, "_apply_request_headers", apply_then_route
+        )
+
+    await _resolve_url(
+        headered_transport, memory_session_factory, f"{base}/page"
+    )
+
+    assert seen == {"own/page": "jkent", "own/live.json": "jkent"}
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Playwright re-sends a route's header overrides on every redirect "
+    "hop without offering the hop to routes",
+)
+async def test_scraper_headers_do_not_follow_a_cross_origin_redirect(
+    headered_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    serve_routes: ServeRoutes,
+) -> None:
+    seen: _SeenHeaders = {}
+    other = await serve_routes(
+        {
+            "/landing": _recording(
+                seen, "other", "<html><body><p id='done'></p></body></html>"
+            )
+        }
+    )
+    own = await serve_routes(
+        {"/start": _redirect(seen, "own", f"{other}/landing")}
+    )
+
+    await _resolve_url(
+        headered_transport, memory_session_factory, f"{own}/start"
+    )
+
+    assert seen == {"own/start": "jkent", "other/landing": None}
+
+
+async def test_request_headers_end_with_their_request(
+    headered_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    serve_routes: ServeRoutes,
+) -> None:
+    """A request's own header override is gone by the page's next request."""
+    seen: list[str | None] = []
+
+    async def page(request: web.Request) -> web.Response:
+        seen.append(request.headers.get("X-Court-Client"))
+        return web.Response(
+            text="<html><body><p id='done'></p></body></html>",
+            content_type="text/html",
+        )
+
+    base = await serve_routes({"/page": page})
+    sf = memory_session_factory
+
+    await _resolve_url(
+        headered_transport, sf, f"{base}/page", headers={"x-court-client": "1"}
+    )
+    await _resolve_url(headered_transport, sf, f"{base}/page")
+
+    assert seen == ["1", "jkent"]
+
+
+async def test_archive_download_carries_scraper_headers(
+    headered_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    serve_routes: ServeRoutes,
+) -> None:
+    """The file's own request gets the headers too."""
+    seen: _SeenHeaders = {}
+
+    async def file_(request: web.Request) -> web.Response:
+        seen[request.path] = request.headers.get("X-Court-Client")
+        return web.Response(
+            body=b"%PDF-1.7\n",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Disposition": 'attachment; filename="file.bin"',
+            },
+        )
+
+    base = await serve_routes({"/file.bin": file_})
+    url = f"{base}/file.bin"
+    handle = await headered_transport.acquire(0)
+    rid = await _insert_request_row(memory_session_factory, url)
+    request = Request(
+        request=HTTPRequestParams(method=HttpMethod.GET, url=url),
+        step="collect",
+        archive=True,
+    )
+    stream = await headered_transport.resolve_archive(
+        handle, QueuedRequest(request=request, request_id=rid)
+    )
+    await headered_transport.finish_archiving(stream)
+
+    assert seen == {"/file.bin": "jkent"}
+
+
 # --- Crash recovery (browser-free) ----------------------------------------
 
 
@@ -2246,9 +2552,6 @@ async def test_resolve_snapshots_dom_on_timeout() -> None:
         def __init__(self) -> None:
             self.calls: list[str] = []
 
-        async def set_extra_http_headers(self, _headers: object) -> None:
-            return None
-
         async def goto(
             self,
             _url: str,
@@ -2332,9 +2635,6 @@ async def test_resolve_via_timeout_snapshots_like_a_plain_one(
         def __init__(self) -> None:
             self.calls: list[str] = []
 
-        async def set_extra_http_headers(self, _headers: object) -> None:
-            return None
-
         async def wait_for_selector(
             self, _selector: str, **kwargs: object
         ) -> None:
@@ -2414,9 +2714,6 @@ async def test_resolve_goto_honors_request_timeout() -> None:
         def __init__(self) -> None:
             self.goto_kwargs: dict[str, object] = {}
 
-        async def set_extra_http_headers(self, _headers: object) -> None:
-            return None
-
         async def goto(self, _url: str, **kwargs: object) -> None:
             self.goto_kwargs = kwargs
 
@@ -2482,9 +2779,6 @@ async def test_await_conditions_without_a_timeout_use_the_requests(
 
         def __init__(self) -> None:
             self.waits: dict[str, object] = {}
-
-        async def set_extra_http_headers(self, _headers: object) -> None:
-            return None
 
         async def goto(self, _url: str, **_kwargs: object) -> None:
             return None
@@ -2571,9 +2865,6 @@ async def test_resolve_snapshot_is_the_dom_as_utf8() -> None:
 
     class _FakePage(_EventlessPage):
         url = "https://example.com/x"
-
-        async def set_extra_http_headers(self, _headers: object) -> None:
-            return None
 
         async def goto(self, _url: str, **_kwargs: object) -> None:
             return None
