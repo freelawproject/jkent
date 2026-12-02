@@ -198,7 +198,8 @@ def test_find_form_by_xpath(form_page: PageElement):
     assert form.action == "https://example.com/search"
     assert form.method == "POST"
     assert form.selector.value == "//form[@id='search']"
-    assert len(form.fields) == 4  # query, token, category, description
+    # query, token, category, description, and the unnamed submit button
+    assert len(form.fields) == 5
 
 
 def test_find_form_by_css(form_page: PageElement):
