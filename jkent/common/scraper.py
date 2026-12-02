@@ -107,7 +107,10 @@ class DriverRequirement(Enum):
         FF_ALIKE: Requires a Firefox-like browser profile.
         CHROME_ALIKE: Requires a Chrome-like browser profile.
         RCAP_HANDLER: Requires reCAPTCHA interstitial handling (auto-selects Camoufox).
-        CFCAP_HANDLER: Requires Cloudflare interstitial handling (auto-selects Camoufox).
+        CFCAP_HANDLER: Requires Cloudflare interstitial handling (auto-selects
+            Camoufox). Runs headed, so it needs a display (Xvfb in the
+            container); a headless setting for it raises
+            :class:`ScraperConfigError` when the transport is built.
         H11_HEADER_FIXES: Loosen h11 response-header validation.
         FOLLOW_REDIRECTS: Have httpx2 follow 3xx redirects automatically.
         STRICTLY_SERIAL: One worker; on transient retry, idle until the
