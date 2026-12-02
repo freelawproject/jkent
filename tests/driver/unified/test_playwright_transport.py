@@ -1105,6 +1105,54 @@ async def test_resolve_stores_no_served_staging_traffic_as_the_childs(
     )
 
 
+@pytest.mark.parametrize(
+    ("bodies", "served"),
+    [
+        # The parent's load sends a nonce: every capture differs from the
+        # replay, but they are all that one request.
+        pytest.param([b'{"t":1}', b'{"t":1}'], b"first", id="one-request"),
+        # Two different operations: the replay's is neither.
+        pytest.param([b'{"op":"A"}', b'{"op":"B"}'], None, id="two-requests"),
+    ],
+)
+async def test_unmatched_sub_request_body_is_served_only_when_unambiguous(
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    bodies: list[bytes],
+    served: bytes | None,
+) -> None:
+    """A body no capture sent gets a stored response only if all sent one.
+
+    Captures that sent different bodies were different requests, and which
+    of their responses belongs to a third is unknowable; the network
+    answers it instead.
+    """
+    sf = memory_session_factory
+    transport = PlaywrightTransport(_Scraper(), db=_sql_manager(sf))
+    url = "https://x.example/graphql"
+    parent_id = await _insert_request_row(sf, "https://x.example/parent")
+    captures = []
+    for sent, response in zip(bodies, (b"first", b"second"), strict=True):
+        capture = IncidentalCapture(
+            resource_type="fetch", method="POST", url=url, body=sent
+        )
+        capture.status_code = 200
+        capture.response_headers_json = "{}"
+        capture.set_body(response, compress(response))
+        captures.append(capture)
+    db = transport._db
+    assert db is not None
+    await db.replace_incidental_requests(parent_id, captures)
+
+    lookup = await transport._parent_sub_requests(parent_id)
+    cached = await lookup("POST", url, b'{"op":"C","t":2}')
+
+    assert (cached.body if cached is not None else None) == served
+    # A body a capture did send still gets that capture's response.
+    exact = await lookup("POST", url, bodies[1])
+    assert exact is not None
+    assert exact.body == (b"first" if bodies[0] == bodies[1] else b"second")
+
+
 async def test_resolve_no_via_child_navigates_to_own_url(
     nav_transport: PlaywrightTransport,
     memory_session_factory: async_sessionmaker[AsyncSession],
