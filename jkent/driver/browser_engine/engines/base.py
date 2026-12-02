@@ -163,19 +163,23 @@ class BrowserEngine(abc.ABC):
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[BrowserContext]:
         """Yield a live ``BrowserContext``; tear it down on exit."""
-        async with self._session():
-            try:
-                context = await self._open()
-                self._acquired = True
-                yield context
-            finally:
-                # Also after a failed open: a launched browser whose context
-                # never came up must not leak.
-                self._acquired = False
-                await self._close_context()
-                if self._scratch_root is not None:
-                    shutil.rmtree(self._scratch_root, ignore_errors=True)
-                    self._scratch_root = None
+        try:
+            async with self._session():
+                try:
+                    context = await self._open()
+                    self._acquired = True
+                    yield context
+                finally:
+                    # Also after a failed open: a launched browser whose
+                    # context never came up must not leak.
+                    self._acquired = False
+                    await self._close_context()
+        finally:
+            # Outside the session: a session can create the scratch root
+            # (building launch options) and then fail before yielding.
+            if self._scratch_root is not None:
+                shutil.rmtree(self._scratch_root, ignore_errors=True)
+                self._scratch_root = None
 
     async def restart_context(self) -> BrowserContext:
         """Tear down + rebuild the context after a crash.

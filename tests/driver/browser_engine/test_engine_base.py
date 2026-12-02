@@ -6,10 +6,13 @@ No browser is launched; contexts are fakes that record what they are handed.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import pytest
+from typing_extensions import override
 
 from jkent.common.exceptions import TransientException
 from jkent.driver.browser_engine.browser_profile import BrowserProfile
@@ -19,6 +22,9 @@ from jkent.driver.browser_engine.engines.base import (
     apply_init_scripts,
     parse_proxy_for_playwright,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 
 @pytest.mark.parametrize(
@@ -143,6 +149,31 @@ async def test_restart_inside_acquire_is_allowed() -> None:
     engine = _NullEngine(scraper=MagicMock())
     async with engine.acquire():
         assert await engine.restart_context() is not None
+
+
+class _SessionFailsAfterScratch(_NullEngine):
+    """Creates its scratch user-data dir, then fails before yielding."""
+
+    created: Path | None = None
+
+    def _build_launch_options(self) -> None:
+        self.created = self._user_data_dir("p")
+        raise ValueError("bad launch option")
+
+    @asynccontextmanager
+    @override
+    async def _session(self) -> AsyncIterator[None]:
+        self._build_launch_options()
+        yield
+
+
+async def test_a_session_that_fails_to_start_removes_its_scratch_dir() -> None:
+    engine = _SessionFailsAfterScratch(scraper=MagicMock())
+    with pytest.raises(ValueError, match="bad launch option"):
+        async with engine.acquire():
+            pass
+    assert engine.created is not None
+    assert not engine.created.parent.exists()
 
 
 @pytest.mark.parametrize("message", DEAD_CONNECTION_MESSAGES)
