@@ -374,12 +374,18 @@ class TestCloudflareFlowPath:
 
         page.on = MagicMock(side_effect=_on)
         page.remove_listener = MagicMock()
+        # Nothing interactive renders, so only the flow count can end it.
+        absent = _permissive_locator()
+        absent.wait_for = AsyncMock(side_effect=PlaywrightTimeoutError("none"))
+        page.locator = MagicMock(return_value=absent)
 
         with caplog.at_level("WARNING"):
             await handler._await_flow_readiness(page)
         assert "saw 1 matching response(s)" in caplog.text
 
-    async def test_readiness_fires_on_second_flow_post(self) -> None:
+    async def test_readiness_fires_on_second_flow_post(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """Two POST-200s to the flow path release the wait before its timeout.
 
         Drives ``navigate_through`` with a page that replays a realistic
@@ -430,21 +436,35 @@ class TestCloudflareFlowPath:
         # Every locator wait resolves immediately, so navigate_through reaches
         # the press and then reports cleared, rather than exercising the
         # widget-click fallback.
-        page.locator = MagicMock(return_value=_permissive_locator())
+        # The widget only mounts once the flow POSTs are in, as on a live
+        # challenge; mounted any earlier, it would end the wait by itself.
+        mounted = asyncio.Event()
+        locator = _permissive_locator()
+
+        async def _wait_for(**_kw: Any) -> None:
+            await mounted.wait()
+
+        locator.wait_for = AsyncMock(side_effect=_wait_for)
+        page.locator = MagicMock(return_value=locator)
+
+        def _feed() -> None:
+            for resp in sequence:
+                for fn in listeners:
+                    fn(resp)
+            asyncio.get_running_loop().call_later(0.01, mounted.set)
 
         # The listener has to be fed before the readiness wait would expire,
         # so drive the whole thing under a deadline far below the 20s timeout.
         async def _drive() -> None:
-            fed = asyncio.get_running_loop().call_later(
-                0.01,
-                lambda: [fn(resp) for resp in sequence for fn in listeners],
-            )
+            fed = asyncio.get_running_loop().call_later(0.01, _feed)
             try:
                 await handler.navigate_through(page)
             finally:
                 fed.cancel()
 
-        await asyncio.wait_for(_drive(), timeout=5.0)
+        with caplog.at_level("INFO"):
+            await asyncio.wait_for(_drive(), timeout=5.0)
+        assert "orchestrator ready" in caplog.text
         # Space goes through the low-level down/dwell/up in
         # ``_press_space_humanlike``, not ``press`` — only Tab is a press.
         page.keyboard.press.assert_any_await("Tab")
@@ -519,6 +539,23 @@ async def test_flow_readiness_timeout_continues_and_unhooks() -> None:
         await CloudflareHandler()._await_flow_readiness(page)
     (listener,) = [c.args[1] for c in page.on.call_args_list]
     page.remove_listener.assert_called_once_with("response", listener)
+
+
+async def test_flow_readiness_ends_once_the_widget_is_up() -> None:
+    """A widget already mounted means readiness has passed, seen or not.
+
+    A watch armed after navigation misses the flow POSTs that came before
+    it, and would otherwise sit out the whole timeout on a ready widget.
+    """
+    page = _make_page()
+    page.on = MagicMock()
+    page.remove_listener = MagicMock()
+    page.locator = MagicMock(return_value=_permissive_locator())
+    with patch.object(CloudflareHandler, "_READY_TIMEOUT_MS", 5_000):
+        await asyncio.wait_for(
+            CloudflareHandler()._await_flow_readiness(page), timeout=1.0
+        )
+    page.remove_listener.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
