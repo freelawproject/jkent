@@ -276,6 +276,24 @@ def _merge_overrides(
     return out
 
 
+def _submitter_pairs(field: FormField) -> list[tuple[str, str]]:
+    """What the activated submit control itself submits.
+
+    An image button sends where it was clicked, ``name.x``/``name.y``, and
+    never its ``name=value``. There is no click here, so the point is
+    ``0``/``0``, which is also what a browser's ``requestSubmit`` sends.
+
+    Args:
+        field: The activated submit or image control.
+
+    Returns:
+        Its pairs, in the order a browser sends them.
+    """
+    if field.field_type == "image":
+        return [(f"{field.name}.x", "0"), (f"{field.name}.y", "0")]
+    return [(field.name, field.value or "")]
+
+
 @dataclass(frozen=True)
 class Form:
     """Represents an HTML <form> element with its fields and submission details.
@@ -397,12 +415,12 @@ class Form:
         # One pair per submitting control, in document order. A browser
         # submits only the activated submit control's name/value, not every
         # submit button in the form.
-        defaults = [
-            (field.name, field.value or "")
-            for field in self.fields
-            if field.field_type not in ("submit", "image")
-            or field is activated_submit
-        ]
+        defaults: list[tuple[str, str]] = []
+        for field in self.fields:
+            if field.field_type not in ("submit", "image"):
+                defaults.append((field.name, field.value or ""))
+            elif field is activated_submit:
+                defaults.extend(_submitter_pairs(field))
         by_name = {
             _normalize_selector_key(key): override
             for key, override in (data or {}).items()
