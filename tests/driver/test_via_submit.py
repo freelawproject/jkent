@@ -302,6 +302,25 @@ class TestSubmitsWhatHttpPosts:
 
         assert browser == http == "q=a&search=Search"
 
+    async def test_an_override_skips_a_disabled_same_named_control(
+        self, page: Page
+    ) -> None:
+        """The override goes to the enabled ``q``, not the disabled one.
+
+        Counting the disabled control as a position wrote the value where it
+        is never sent and disabled the enabled control as a surplus repeat.
+        """
+        http, browser = await self._bodies(
+            page,
+            "<form method='post' action='/target'>"
+            "<input name='q' value='old' disabled>"
+            "<input name='q' value='cur'>"
+            "<button name='go' value='1'>Go</button></form>",
+            {"q": "new"},
+        )
+
+        assert browser == http == "q=new&go=1"
+
 
 #: Each forwarded call: method name, positional and keyword arguments.
 _Calls = list[tuple[str, tuple[Any, ...], dict[str, Any]]]
@@ -418,14 +437,15 @@ class TestFillTimeout:
     ) -> None:
         """``select_option`` waits for the ``<select>`` to be enabled.
 
-        A page script can disable a select the harvest saw enabled. The wait
-        must end at the request's ``timeout_ms``, not Playwright's 30 s
-        default, and the transient must say the fill failed: it was not a
-        navigation that never arrived.
+        A select in a disabled ``<fieldset>`` carries no ``disabled``
+        attribute of its own, so the fill reaches it and ``select_option``
+        waits on it. The wait must end at the request's ``timeout_ms``, not
+        Playwright's 30 s default, and the transient must say the fill
+        failed: it was not a navigation that never arrived.
         """
         await page.set_content(
-            "<form id='f'><select name='s' disabled>"
-            "<option value='a'>a</option></select>"
+            "<form id='f'><fieldset disabled><select name='s'>"
+            "<option value='a'>a</option></select></fieldset>"
             "<input type='submit' name='go' value='Search'></form>"
         )
         via = ViaFormSubmit(

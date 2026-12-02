@@ -430,7 +430,7 @@ async def fill_repeated_field(
     exactly these repeats, no more and no fewer.
     """
     str_values = [str(v) for v in values]
-    field = await form.query_selector(_named(name))
+    field = await form.query_selector(_enabled(name))
     if field is None:
         # No rendered control for this name. ViaFormSubmit can carry
         # fields the form never showed (the merged overrides a scraper
@@ -456,7 +456,7 @@ async def fill_repeated_field(
     # bare PlaywrightError ("Cannot select several options in a non-multiple
     # select"), which ``execute_via_navigation`` does not map to a transient,
     # so the request would fail permanently with its retry budget untouched.
-    elements = await form.query_selector_all(_named(name))
+    elements = await form.query_selector_all(_enabled(name))
     for element, str_value in zip(elements, str_values):
         tag = await element.evaluate("el => el.tagName.toLowerCase()")
         if tag == "select":
@@ -501,6 +501,16 @@ def _named(name: str) -> str:
     return f'[name="{escaped}"]'
 
 
+def _enabled(name: str) -> str:
+    """The ``name=`` controls ``find_form`` collects: no ``disabled`` attribute.
+
+    A disabled control never submits, so ``Form.submit`` gives it no
+    position among a name's values. The attribute, not ``:disabled``: a
+    control in a disabled ``<fieldset>`` is one ``find_form`` keeps.
+    """
+    return f"{_named(name)}:not([disabled])"
+
+
 _DISABLE_UNLESS_SUBMIT = """(el) => {
     if (el.type !== "submit" && el.type !== "image") {
         el.disabled = true;
@@ -539,6 +549,7 @@ _SET_CHECKED_GROUP = """(form, args) => {
     const boxes = Array.from(form.elements).filter(
         (el) => el.name === args.name
             && (el.type === "radio" || el.type === "checkbox")
+            && !el.hasAttribute("disabled")
     );
     for (const el of boxes) {
         el.checked = args.values.includes(el.value);
