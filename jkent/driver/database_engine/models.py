@@ -217,6 +217,17 @@ class Request(CompressedPayloadColumns, Base):
             "priority",
             "id",
         ),
+        # The pre-resolved rows, in dequeue order. A dequeue for some lanes
+        # claims these whatever their lane, and without this index finding
+        # the best one walks every pending row. Partial, so only those rows
+        # pay for it.
+        sa.Index(
+            "idx_requests_preresolved",
+            "status",
+            "priority",
+            "id",
+            sqlite_where=sa.text("preresolved IS 1"),
+        ),
         sa.Index("idx_requests_step", "step"),
         sa.Index("idx_requests_cache_key", "cache_key"),
         sa.Index("idx_requests_parent", "parent_request_id"),

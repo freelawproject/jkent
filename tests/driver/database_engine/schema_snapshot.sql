@@ -25,6 +25,9 @@ CREATE INDEX idx_requests_compression_dict ON requests (compression_dict_id);
 -- index: idx_requests_parent
 CREATE INDEX idx_requests_parent ON requests (parent_request_id);
 
+-- index: idx_requests_preresolved
+CREATE INDEX idx_requests_preresolved ON requests (status, priority, id) WHERE preresolved IS 1;
+
 -- index: idx_requests_response_status_code
 CREATE INDEX idx_requests_response_status_code ON requests (response_status_code);
 

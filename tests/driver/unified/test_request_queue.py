@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+import sqlalchemy as sa
 
 from jkent.data_types import (
     NO_RATE_LIMIT,
@@ -25,6 +26,7 @@ from jkent.data_types import (
     Request,
     ScraperConfigError,
 )
+from jkent.driver.database_engine.models import Request as RequestRow
 from jkent.driver.database_engine.sql_manager import SQLManager
 from jkent.driver.unified_driver.persistence import RequestQueue
 from tests.db_queries import fetch_requests, get_request_row
@@ -273,6 +275,30 @@ async def test_no_lanes_claims_nothing_and_none_claims_any(
     dequeued = await queue.get_next_request()
     assert dequeued is not None
     assert dequeued.request.request.url == "https://example.com/file-a"
+
+
+async def test_a_lane_filter_still_claims_a_preresolved_row(
+    sql_manager: SQLManager,
+) -> None:
+    """A pre-resolved row is never sent, so no lane holds it back.
+
+    Even with no lane asked for, it is claimed in its turn.
+    """
+    queue = await _laned_queue(sql_manager)
+    async with sql_manager.session_factory() as session:
+        await session.execute(
+            sa.update(RequestRow)
+            .where(RequestRow.url == "https://example.com/file-b")
+            .values(preresolved=True)
+        )
+        await session.commit()
+
+    dequeued = await queue.get_next_request([])
+    assert dequeued is not None
+    assert dequeued.request.request.url == "https://example.com/file-b"
+    assert dequeued.preresolved
+    assert await queue.get_next_request([]) is None
+    assert await _claim_url(queue, ["search"]) == "https://example.com/search"
 
 
 async def test_a_lane_filter_skips_a_retry_still_in_backoff(

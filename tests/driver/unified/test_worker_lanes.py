@@ -13,6 +13,7 @@ limiters and a lane-aware queue fake:
   request and waits for that request's lane;
 - a claimed request that is never sent (a skipped archive download) hands
   its lane's turn straight back;
+- a pre-resolved request waits for no lane, even when none is ready;
 - pushback reaches the request's own lane with the time it was sent.
 
 The lane filter itself — which rows a set of lanes claims — is under test
@@ -81,9 +82,17 @@ def _request(
 class LaneQueue:
     """An in-memory queue that claims by priority within the lanes asked for."""
 
-    def __init__(self, rows: list[tuple[int, Request]]) -> None:
+    def __init__(
+        self,
+        rows: list[tuple[int, Request]],
+        *,
+        preresolved: Collection[int] = (),
+    ) -> None:
         # (priority, request), ids in insertion order.
         self._pending = dict(enumerate(rows, start=1))
+        # Ids whose response is already stored: claimable whatever lanes
+        # are asked for, like the database's own dequeue.
+        self._preresolved = set(preresolved)
         self._in_flight = 0
         self.asked: list[Collection[str] | None] = []
 
@@ -95,6 +104,7 @@ class LaneQueue:
             (priority, request_id)
             for request_id, (priority, request) in self._pending.items()
             if lanes is None
+            or request_id in self._preresolved
             or (request.rate_limit or DEFAULT_RATE_LIMIT) in lanes
         ]
         if not claimable:
@@ -102,7 +112,7 @@ class LaneQueue:
         _, request_id = min(claimable)
         _, request = self._pending.pop(request_id)
         self._in_flight += 1
-        return (request_id, request, None, False)
+        return (request_id, request, None, request_id in self._preresolved)
 
     async def seconds_until_next_pending(self) -> float | None:
         return 0.0 if self._pending else None
@@ -175,6 +185,7 @@ def _workers(
     limiters: dict[str, RateLimiter],
     scraper: StubScraper | None = None,
     storage: Any = None,
+    executor: RecordingExecutor | None = None,
     **kw: Any,
 ) -> list[PoolWorker]:
     collabs = _collabs(
@@ -187,7 +198,7 @@ def _workers(
                 **limiters,
             }
         ),
-        executor=RecordingExecutor(),
+        executor=executor or RecordingExecutor(),
         storage=storage or RecordingStorage(),
         stop_event=asyncio.Event(),
         scraper=scraper or StubScraper(),
@@ -229,6 +240,51 @@ async def test_a_ready_lane_goes_ahead_while_a_more_urgent_one_waits() -> None:
     ]
     # Every claim after the first named only the lanes that could send.
     assert [NO_RATE_LIMIT] in queue.asked
+
+
+class _PreresolvedStorage(RecordingStorage):
+    async def load_preresolved_response(
+        self, request_id: int, request: Request
+    ) -> Response:
+        return Response(
+            request=request,
+            status_code=200,
+            headers={},
+            content=b"",
+            text="",
+            url=request.request.url,
+        )
+
+
+async def test_a_preresolved_request_waits_for_no_lane() -> None:
+    # Both lanes rest for a minute after their first send; the stored
+    # response behind them needs neither.
+    queue = LaneQueue(
+        [
+            (1, _request("paced0")),
+            (1, _request("free0", lane=NO_RATE_LIMIT)),
+            (5, _request("stored")),
+        ],
+        preresolved=[3],
+    )
+    executor = RecordingExecutor()
+    (worker,) = _workers(
+        1,
+        queue=queue,
+        transport=TimedTransport(),
+        limiters={
+            DEFAULT_RATE_LIMIT: CappedPaceLimiter(60.0),
+            NO_RATE_LIMIT: CappedPaceLimiter(60.0),
+        },
+        storage=_PreresolvedStorage(),
+        executor=executor,
+    )
+
+    await asyncio.wait_for(worker.run(), timeout=5)
+
+    assert executor.completed == [1, 2, 3]
+    # Claimed with no lane ready to ask for.
+    assert [] in queue.asked
 
 
 async def test_a_waiting_lane_holds_no_worker_and_no_request() -> None:
