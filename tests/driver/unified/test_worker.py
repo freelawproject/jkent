@@ -859,6 +859,30 @@ async def test_skipped_archive_bypasses_gate_and_network() -> None:
     assert executor.completed == [1]  # still persisted (skip ArchiveResponse)
 
 
+async def test_skipped_archive_takes_no_lease() -> None:
+    """A cached file needs no handle: a lease can reset or rebuild a page."""
+    transport = AdapterTransport()
+    executor = RecordingExecutor()
+    worker = PoolWorker(
+        1,
+        _collabs(
+            queue=_single_request_queue(_make_request(archive=True)),
+            transport=transport,
+            rate_limiter=NoopRateLimiter(),
+            executor=executor,
+            storage=RecordingStorage(),
+            stop_event=asyncio.Event(),
+            scraper=StubScraper(),
+            archive_handler=SkipArchiveHandler(),
+        ),
+    )
+
+    await worker.run()
+
+    assert transport.acquire_count == 0
+    assert executor.completed == [1]
+
+
 class _ChunkStream(ArchiveStream):
     def __init__(self, chunks: list[bytes]) -> None:
         # Served from somewhere other than the requested URL, as after a

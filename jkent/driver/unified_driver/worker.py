@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from jkent.driver.database_engine.queue import Dequeued
     from jkent.driver.handles import WorkerHandle
     from jkent.driver.unified_driver.rate_limiter import Turn
+    from jkent.driver.unified_driver.steps import AutowaitPage
     from jkent.driver.unified_driver.transport import (
         ArchiveStream,
         AwaitCondition,
@@ -642,36 +643,39 @@ class PoolWorker:
                 speculation_outcome=SpeculationOutcome.TERMINATED_EARLY,
             )
             return
-        # Lease at the top of each attempt; a poisoned handle is rebuilt
-        # here. acquire can raise TransientException — same handling as
-        # resolve below.
-        handle: WorkerHandle = await self._transport.acquire(self.worker_id)
-
-        queued = QueuedRequest(
-            request=request,
-            request_id=request_id,
-            parent_request_id=parent_request_id,
-        )
         is_archive = request.archive
-
-        # Archive pre-check BEFORE gating: a skipped download does no
-        # network I/O, so it must not use up its lane's turn.
+        # Archive pre-check before the lease and the gates: a skipped
+        # download does no network I/O, so it needs no handle and must not
+        # use up its lane's turn.
         archive_decision: ArchiveDecision | None = None
-        skip_download = False
         if is_archive:
             archive_decision = await self._archive_should_download(request)
-            skip_download = not archive_decision.download
+        page: AutowaitPage | None = None
+        if archive_decision is not None and not archive_decision.download:
+            response: Response = self._skipped_archive_response(
+                request, archive_decision
+            )
+        else:
+            # Lease at the top of each attempt; a poisoned handle is rebuilt
+            # here. acquire can raise TransientException — same handling as
+            # resolve below.
+            handle: WorkerHandle = await self._transport.acquire(
+                self.worker_id
+            )
+            queued = QueuedRequest(
+                request=request,
+                request_id=request_id,
+                parent_request_id=parent_request_id,
+            )
 
-        # Gate outside the timed region (and skip it for a skipped
-        # download). Circuit breaker first: an open circuit must not move
-        # the lane's clock, and when it closes the limiter re-spaces the
-        # released workers. The turn was reserved when the request was
-        # claimed, so starting it normally returns at once; with none
-        # reserved (a strictly serial worker, or a direct call) the
-        # request waits for its lane here. The same limiter hears the
-        # outcome (``_report_outcome``). The ``none`` lane and replay pace
-        # through a NoopRateLimiter.
-        if not skip_download:
+            # Gate outside the timed region. Circuit breaker first: an open
+            # circuit must not move the lane's clock, and when it closes the
+            # limiter re-spaces the released workers. The turn was reserved
+            # when the request was claimed, so starting it normally returns
+            # at once; with none reserved (a strictly serial worker, or a
+            # direct call) the request waits for its lane here. The same
+            # limiter hears the outcome (``_report_outcome``). The ``none``
+            # lane and replay pace through a NoopRateLimiter.
             with obs.phase(obs.Phase.CIRCUIT_BREAKER_GATE):
                 await self._circuit_breaker.gate()
             with obs.phase(obs.Phase.RATE_LIMITER_GATE):
@@ -681,41 +685,42 @@ class PoolWorker:
                 else:
                     await self._turn.start(request)
 
-        # Re-stamp the persisted start after the gate so a DB-derived
-        # duration reflects the execute region, not time spent leasing a
-        # handle or waiting for the lane (started_at was stamped
-        # at dequeue) — but only when that actually took time; an immediate
-        # pass-through leaves the dequeue stamp accurate and skips the write.
-        if time.monotonic() - waiting_since >= self.RESTAMP_MIN_GATE_WAIT_S:
-            await self._queue.restamp_request_start(request_id)
+            # Re-stamp the persisted start after the gate so a DB-derived
+            # duration reflects the execute region, not time spent leasing a
+            # handle or waiting for the lane (started_at was stamped at
+            # dequeue) — but only when that actually took time; an
+            # immediate pass-through leaves the dequeue stamp accurate and
+            # skips the write.
+            if (
+                time.monotonic() - waiting_since
+                >= self.RESTAMP_MIN_GATE_WAIT_S
+            ):
+                await self._queue.restamp_request_start(request_id)
 
-        try:
-            with obs.phase(obs.Phase.TRANSPORT_RESOLVE):
-                if is_archive:
-                    response = await self._resolve_archive(
-                        handle,
-                        queued,
-                        archive_decision,
-                        skip_download=skip_download,
-                    )
-                else:
-                    response = await self._transport.resolve(
-                        handle,
-                        queued,
-                        await_conditions=self._await_conditions(step_name),
-                    )
-        finally:
-            # The lane's turn ends with the response, or without one: a
-            # reactive lane rests from here, not from the end of the step,
-            # and a skipped download hands its turn straight back.
-            if self._turn is not None:
-                self._turn.finish()
+            try:
+                with obs.phase(obs.Phase.TRANSPORT_RESOLVE):
+                    if is_archive:
+                        response = await self._resolve_archive(handle, queued)
+                    else:
+                        response = await self._transport.resolve(
+                            handle,
+                            queued,
+                            await_conditions=self._await_conditions(step_name),
+                        )
+            finally:
+                # The lane's turn ends with the response, or without one: a
+                # reactive lane rests from here, not from the end of the
+                # step.
+                if self._turn is not None:
+                    self._turn.finish()
 
-        # The site responded. Record it before the step runs: what
-        # the step makes of the response is not the server's doing,
-        # and a skipped archive download (no network I/O) never gets here.
-        if not skip_download:
+            # The site responded. Record it before the step runs: what the
+            # step makes of the response is not the server's doing.
             self._server_answered = True
+            # A Playwright WorkerPage handle carries a live ``.page`` (for
+            # autowait); the ``WorkerHandle`` default is None, which is what
+            # HTTP/replay noop handles hand back.
+            page = handle.page
 
         # Track speculation outcome for @speculate requests before the
         # step runs (on the success path).
@@ -732,17 +737,14 @@ class PoolWorker:
                 request_id, request, response, speculation_outcome
             )
         else:
-            # Persist + run step + mark complete. A Playwright
-            # WorkerPage handle carries a live ``.page`` (for autowait); the
-            # ``WorkerHandle`` default is None, which is what HTTP/replay
-            # noop handles hand back.
+            # Persist + run step + mark complete.
             with obs.phase(obs.Phase.STEP):
                 await self._executor.complete_request(
                     request_id,
                     response,
                     request,
                     step_name,
-                    page=handle.page,
+                    page=page,
                     speculation_outcome=speculation_outcome,
                 )
 
@@ -751,45 +753,47 @@ class PoolWorker:
         if not is_archive:
             await self._record_for_compactor(step_name)
 
-    async def _resolve_archive(
-        self,
-        handle: WorkerHandle,
-        queued: QueuedRequest,
-        decision: ArchiveDecision | None,
-        *,
-        skip_download: bool,
-    ) -> Response:
-        """Resolve an archive request into an ``ArchiveResponse``.
+    def _skipped_archive_response(
+        self, request: Request, decision: ArchiveDecision
+    ) -> ArchiveResponse:
+        """A synthetic response pointing at an already-stored file.
 
-        On a skip decision, returns a synthetic response pointing at the
-        existing file with no network I/O. Otherwise streams the body via the
-        transport, saves it through the archive handler — which reports the
-        size and SHA-256 it measured on the way to storage, and verifies
-        them against whatever the response headers promised — and releases
-        the transport-side backing with ``finish_archiving``.
+        Args:
+            request: The archive request whose download was skipped.
+            decision: The archive handler's skip verdict.
+
+        Returns:
+            The archive response, pointing at the existing file.
+        """
+        return ArchiveResponse(
+            status_code=200,
+            headers={},
+            content=b"",
+            text="",
+            url=request.request.url,
+            request=request,
+            file_url=decision.file_url,
+        )
+
+    async def _resolve_archive(
+        self, handle: WorkerHandle, queued: QueuedRequest
+    ) -> ArchiveResponse:
+        """Download an archive request into an ``ArchiveResponse``.
+
+        Streams the body via the transport, saves it through the archive
+        handler — which reports the size and SHA-256 it measured on the way
+        to storage, and verifies them against whatever the response headers
+        promised — and releases the transport-side backing with
+        ``finish_archiving``.
 
         Args:
             handle: The worker's transport handle.
             queued: The leased archive request.
-            decision: The archive handler's verdict, on a skip.
-            skip_download: Whether the file is already stored.
 
         Returns:
             The archive response, pointing at the stored file.
         """
         request = queued.request
-        if skip_download:
-            assert decision is not None
-            return ArchiveResponse(
-                status_code=200,
-                headers={},
-                content=b"",
-                text="",
-                url=request.request.url,
-                request=request,
-                file_url=decision.file_url,
-            )
-
         stream: ArchiveStream = await self._transport.resolve_archive(
             handle, queued
         )
