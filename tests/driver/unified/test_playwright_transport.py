@@ -1059,6 +1059,10 @@ _BODIED_PARAMS = [
     pytest.param(HttpMethod.POST, {"q": "x"}, None, id="post-data"),
     pytest.param(HttpMethod.POST, None, None, id="post-no-body"),
     pytest.param(HttpMethod.GET, None, {"q": "x"}, id="get-json"),
+    # An empty JSON value is still a body: httpx sends it.
+    pytest.param(HttpMethod.GET, None, {}, id="get-empty-json-object"),
+    pytest.param(HttpMethod.GET, None, [], id="get-empty-json-array"),
+    pytest.param(HttpMethod.GET, None, 0, id="get-json-zero"),
 ]
 
 
@@ -1069,7 +1073,7 @@ async def test_resolve_rejects_a_via_less_request_that_is_not_a_plain_get(
     counted_search: _StagingSite,
     method: HttpMethod,
     data: dict[str, str] | None,
-    json_body: dict[str, str] | None,
+    json_body: object,
 ) -> None:
     """With no via the browser can only navigate, so it sends nothing.
 
