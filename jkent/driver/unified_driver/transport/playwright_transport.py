@@ -739,6 +739,23 @@ class PlaywrightTransport(Transport[WorkerPage]):
         # Playwright surfaces it. None falls back to 200 (e.g. same-document
         # navigations expose no response).
         nav_status: int | None = None
+        # The main frame's document responses, in order, and how many of
+        # them came before this request's own navigation (a staged parent's,
+        # a cleared interstitial's). Page script (``location.href``, a meta
+        # refresh, even inline before the goto returns) or an interstitial
+        # handler can move the page on to another document, and the snapshot
+        # is of the last one.
+        documents: list[PlaywrightResponse] = []
+        prior_documents = 0
+
+        def _on_response(resp: PlaywrightResponse) -> None:
+            if (
+                resp.request.is_navigation_request()
+                and resp.frame == page.main_frame
+            ):
+                documents.append(resp)
+
+        page.on("response", _on_response)
         try:
             # Parent-tab staging is only for via (click/form) requests reached
             # FROM a parent page; a plain child request that merely records a
@@ -752,6 +769,7 @@ class PlaywrightTransport(Transport[WorkerPage]):
                     staged = await self._stage_parent_tab(
                         page, queued.parent_request_id, timeout_ms=timeout_ms
                     )
+                prior_documents = len(documents)
                 if staged:
                     # Parent page is loaded from cache; click/submit the via to
                     # navigate through to the child, then snapshot the child DOM.
@@ -811,6 +829,7 @@ class PlaywrightTransport(Transport[WorkerPage]):
                     # navigation status now describes the (gone) interstitial,
                     # not the real content, so don't claim it.
                     nav_status = None
+                    prior_documents = len(documents)
                     await winner.navigate_through(page)
                     for condition in await_conditions:
                         await self._apply_await_condition(
@@ -830,6 +849,10 @@ class PlaywrightTransport(Transport[WorkerPage]):
             if not isinstance(exc.__cause__, PlaywrightTimeoutError):
                 raise
             timeout_error = exc
+        finally:
+            page.remove_listener("response", _on_response)
+        if len(documents) > prior_documents:
+            nav_status = documents[-1].status
         if timeout_error is not None:
             # Playwright's timeout only stops the wait — the browser keeps
             # loading. window.stop() is the programmatic stop button (both
