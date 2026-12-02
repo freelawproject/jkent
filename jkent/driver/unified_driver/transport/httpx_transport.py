@@ -23,7 +23,7 @@ else.
 
 The proxy is the first choice made of the transport's ``proxy`` (the
 run's config) and the scraper's ``proxy``, else the environment's
-(:class:`~jkent.data_types.ProxySetting`). Certificates are verified
+(:func:`~jkent.common.scraper.resolve_proxy`). Certificates are verified
 against, first to last: a request's ``verify``, the transport's
 ``ssl_context``, the scraper's ``get_ssl_context()``, ``SSL_CERT_FILE`` /
 ``SSL_CERT_DIR``, then the OS trust store.
@@ -62,6 +62,7 @@ from jkent.common.exceptions import (
 from jkent.common.headers import merge_headers
 from jkent.common.rate_limits import DEFAULT_RATE_LIMIT
 from jkent.common.request import DEFAULT_TIMEOUT_S, encode_body
+from jkent.common.scraper import resolve_proxy
 from jkent.data_types import (
     BaseScraper,
     CookiesType,
@@ -753,10 +754,7 @@ class HttpxTransport(StatelessTransport):
             if ssl_context is not None
             else self._scraper.get_ssl_context()
         )
-        self._proxy: str | ProxySetting = next(
-            (p for p in (proxy, self._scraper.proxy) if p is not None),
-            ProxySetting.ENVIRONMENT,
-        )
+        self._proxy = resolve_proxy(proxy, self._scraper)
         requirements = self._scraper.driver_requirements
         self._follow_redirects = (
             DriverRequirement.FOLLOW_REDIRECTS in requirements
