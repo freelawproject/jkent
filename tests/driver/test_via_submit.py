@@ -16,12 +16,15 @@ from __future__ import annotations
 import time
 from collections.abc import AsyncIterator
 from typing import Any, cast
+from urllib.parse import urlencode
 
+import lxml.html
 import pytest
 import pytest_asyncio
-from playwright.async_api import ElementHandle, Page, async_playwright
+from playwright.async_api import ElementHandle, Page, Route, async_playwright
 
 from jkent.common.exceptions import TransientException, TransientKind
+from jkent.common.page_element import PageElement
 from jkent.common.via import FieldData, ViaFormSubmit
 from jkent.data_types import CSS
 from jkent.driver.via_actions import (
@@ -232,6 +235,72 @@ class TestImageSubmit:
             )
             == 0
         )
+
+
+class TestSubmitsWhatHttpPosts:
+    """The browser's POST body equals the HTTP transport's for one request.
+
+    Each case builds the request with ``Form.submit`` on the parsed page,
+    then replays its ``via`` on the same page in Chromium through
+    ``execute_via_navigation``, and compares the body the browser really
+    posted with the urlencoded ``field_data`` the HTTP transport posts.
+    """
+
+    _ORIGIN = "https://example.gov"
+
+    async def _bodies(
+        self,
+        page: Page,
+        form_html: str,
+        data: dict[str, Any] | None = None,
+        submit_selector: str | None = None,
+    ) -> tuple[str, str]:
+        """Return ``(http_body, browser_body)`` for one submission."""
+        html = f"<html><body>{form_html}</body></html>"
+        posted: list[str] = []
+
+        async def serve(route: Route) -> None:
+            if route.request.url.endswith("/target"):
+                posted.append(route.request.post_data or "")
+                await route.fulfill(body="<p>done</p>", content_type="text/html")
+            else:
+                await route.fulfill(body=html, content_type="text/html")
+
+        await page.route(f"{self._ORIGIN}/**", serve)
+        await page.goto(f"{self._ORIGIN}/form")
+        form = PageElement(
+            lxml.html.fromstring(html), f"{self._ORIGIN}/form"
+        ).find_form(CSS("form"), "form")
+        request = form.submit(
+            data=data,
+            submit_selector=CSS(submit_selector) if submit_selector else None,
+            step="s",
+        )
+        assert isinstance(request.via, ViaFormSubmit)
+
+        await execute_via_navigation(page, request.via, URL, timeout_ms=5000)
+
+        assert request.request.data is not None
+        return urlencode(request.request.data, doseq=True), posted[-1]
+
+    async def test_a_disabled_first_button_is_not_the_default_submitter(
+        self, page: Page
+    ) -> None:
+        """``Form.submit`` never sees a disabled control.
+
+        A greyed-out "Previous" ahead of "Search" is a common layout. The
+        HTTP transport posts Search; a disabled submitter contributes
+        nothing, so the browser must not pick it either.
+        """
+        http, browser = await self._bodies(
+            page,
+            "<form method='post' action='/target'>"
+            "<input name='q' value='a'>"
+            "<button name='prev' value='Prev' disabled>Prev</button>"
+            "<button name='search' value='Search'>Search</button></form>",
+        )
+
+        assert browser == http == "q=a&search=Search"
 
 
 #: Each forwarded call: method name, positional and keyword arguments.
