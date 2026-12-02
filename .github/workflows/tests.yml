@@ -48,7 +48,23 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
 
+      # zstandard and pyyaml publish no cp315 wheels yet, so on 3.15 uv falls
+      # back to their sdists and needs a C toolchain, which the Playwright
+      # image does not carry. libyaml-dev is part of that: without the headers
+      # pyyaml quietly builds without its C extension, and camoufox imports
+      # yaml.CLoader unconditionally. Drop this step once upstream ships cp315
+      # wheels.
+      - name: Install a C toolchain for sdist builds
+        if: matrix.python-version == '3.15'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential libyaml-dev
+
       - name: Install dependencies
+        # Fail the build rather than silently producing a pyyaml without
+        # CLoader if libyaml ever goes missing again.
+        env:
+          PYYAML_FORCE_LIBYAML: "1"
         run: uv sync
 
       - name: Run tests
