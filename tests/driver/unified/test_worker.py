@@ -1162,6 +1162,40 @@ async def test_success_counts_toward_compactor() -> None:
     assert queue.in_flight_count == 0  # the claim was released
 
 
+@dataclass
+class _StoredResponseStorage(RecordingStorage):
+    async def load_preresolved_response(
+        self, request_id: int, request: Request
+    ) -> Response | None:
+        return _make_response(request)
+
+
+async def test_preresolved_completion_counts_toward_compactor() -> None:
+    """A pre-resolved row stores a body like any other, so it is counted."""
+    queue = _PreresolvedQueue()
+    queue.put(1)
+    compactor = _FakeCompactor()
+    executor = RecordingExecutor()
+    worker = PoolWorker(
+        1,
+        _collabs(
+            queue=queue,
+            transport=AdapterTransport(),
+            rate_limiter=NoopRateLimiter(),
+            executor=executor,
+            storage=_StoredResponseStorage(),
+            stop_event=asyncio.Event(),
+            scraper=StubScraper(),
+            compactors=Compactors({"parse": compactor}),  # type: ignore[dict-item]
+        ),
+    )
+
+    await worker.run()
+
+    assert executor.completed == [1]
+    assert compactor.records == 1
+
+
 async def test_archive_request_does_not_count_toward_compactor() -> None:
     """An archive request must NOT bump the compactor.
 

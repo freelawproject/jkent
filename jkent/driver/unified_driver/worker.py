@@ -514,6 +514,9 @@ class PoolWorker:
                 page=None,
                 store_response=False,
             )
+        # The row holds a response body like any fetched one, so it counts
+        # toward the step's compactor too.
+        await self._record_for_compactor(step_name)
 
     async def _handle_transient(
         self, request_id: int, request: Request, e: TransientException
