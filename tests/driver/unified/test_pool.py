@@ -107,6 +107,33 @@ async def test_default_spawns_the_whole_pool_inline() -> None:
         await pool.cancel()
 
 
+@pytest.mark.parametrize("ramp", [0.0, 7.5])
+async def test_start_counts_workers_already_running(ramp: float) -> None:
+    """Workers spawned before ``start`` are part of ``size``."""
+    release = asyncio.Event()
+    factory = _Factory(release)
+    clock = _RampClock()
+    pool = _pool(factory, size=3, ramp=ramp, clock=clock)
+    full = _pool(_Factory(release), size=1, ramp=ramp, clock=clock)
+    try:
+        pool.spawn()
+        pool.start()
+        if pool.ramp_task is not None:
+            await clock.tick()
+            await asyncio.wait_for(pool.ramp_task, timeout=5.0)
+        assert factory.ids == [0, 1, 2]
+
+        # A pool already at size spawns nothing, and has nothing to ramp.
+        full.spawn()
+        full.start()
+        assert full.active_count == 1
+        assert full.ramp_task is None
+    finally:
+        release.set()
+        await pool.cancel()
+        await full.cancel()
+
+
 async def test_spawn_ids_are_distinct_and_publish_count_changes() -> None:
     counts: list[int] = []
     pool = _pool(_Factory(), size=2, on_change=counts.append)
