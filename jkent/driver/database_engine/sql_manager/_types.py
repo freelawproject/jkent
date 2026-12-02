@@ -225,7 +225,7 @@ class IncidentalCapture(CompressedPayload):
     response-side ones are filled in as the response arrives, so they
     default to None. ``replace_incidental_requests`` splits the fields between
     ``incidental_requests`` and ``incidental_request_storage`` by column
-    name.
+    name, and interns ``headers_json`` in ``incidental_request_headers``.
 
     ``content_md5`` is the digest of the body as delivered, before
     compression — the storage row's identity. Set it, the body and its sizes
@@ -256,10 +256,12 @@ class IncidentalCapture(CompressedPayload):
 class IncidentalRequestRecord(RowModel):
     """An incidental request joined with its storage row.
 
-    Everything but the payload sizes comes from ``incidental_requests``;
-    ``content_size_original`` / ``content_size_compressed`` come from the
-    content-addressed ``incidental_request_storage`` row and are None when
-    the capture had no body to store.
+    Everything but the payload sizes and the headers comes from
+    ``incidental_requests``; ``content_size_original`` /
+    ``content_size_compressed`` come from the content-addressed
+    ``incidental_request_storage`` row and are None when the capture had no
+    body to store, and ``headers_json`` from the interned
+    ``incidental_request_headers`` row.
     ``model_dump(mode="json")`` is the display shape: ``created_at`` renders
     as ISO 8601 and the derived durations/ratio are included.
     """
