@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -14,6 +14,9 @@ from jkent.driver.database_engine.sql_manager._types import (
     model_columns,
 )
 from jkent.driver.database_engine.timestamps import now
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class SpeculationStateInsert(RowModel):
@@ -91,29 +94,47 @@ class SpeculationMixin(SQLManagerBase):
         Returns:
             The tracking row's id.
         """
-        values = state.model_dump(include=_INSERT_FIELDS)
         async with self._write_session() as session:
-            stmt = sqlite_insert(SpeculationTracking).values(**values)
-            upsert = stmt.on_conflict_do_update(
-                index_elements=["func_name"],
-                set_={
-                    **{
-                        column: getattr(stmt.excluded, column)
-                        for column in values
-                        if column != "func_name"
-                    },
-                    # Explicit: SQLAlchemy does not apply ``onupdate`` to an
-                    # ON CONFLICT DO UPDATE SET clause, so the column default
-                    # never fires on this path.
-                    "updated_at": now(),
-                },
-            ).returning(SpeculationTracking.id)
-            # DO UPDATE (never DO NOTHING) means the conflicting row is always
-            # rewritten, so RETURNING yields a row on both the insert and the
-            # update path — no second lookup to resolve the id.
-            row_id = (await session.execute(upsert)).scalar_one()
+            row_id = await self.save_speculation_state_in_session(
+                session, state
+            )
             await session.commit()
             return row_id
+
+    async def save_speculation_state_in_session(
+        self, session: AsyncSession, state: SpeculationStateInsert
+    ) -> int:
+        """:meth:`save_speculation_state` inside an existing session.
+
+        No commit: the caller's transaction decides whether the row lands.
+
+        Args:
+            session: The open write session to upsert in.
+            state: The row to upsert, keyed by ``func_name``.
+
+        Returns:
+            The tracking row's id.
+        """
+        values = state.model_dump(include=_INSERT_FIELDS)
+        stmt = sqlite_insert(SpeculationTracking).values(**values)
+        upsert = stmt.on_conflict_do_update(
+            index_elements=["func_name"],
+            set_={
+                **{
+                    column: getattr(stmt.excluded, column)
+                    for column in values
+                    if column != "func_name"
+                },
+                # Explicit: SQLAlchemy does not apply ``onupdate`` to an
+                # ON CONFLICT DO UPDATE SET clause, so the column default
+                # never fires on this path.
+                "updated_at": now(),
+            },
+        ).returning(SpeculationTracking.id)
+        # DO UPDATE (never DO NOTHING) means the conflicting row is always
+        # rewritten, so RETURNING yields a row on both the insert and the
+        # update path — no second lookup to resolve the id.
+        return (await session.execute(upsert)).scalar_one()
 
     async def load_all_speculation_states(
         self,
