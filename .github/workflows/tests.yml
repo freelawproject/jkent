@@ -38,6 +38,10 @@ jobs:
       # The image sets this, but name it here so the dependency is visible and
       # survives anyone swapping the container out.
       PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+      # A container job gets HOME=/github/home, which the image's pwuser owns
+      # while the job runs as root. Firefox, and so camoufox, refuses to start
+      # under a HOME another user owns.
+      HOME: /root
 
     steps:
       - uses: actions/checkout@v4
@@ -82,9 +86,19 @@ jobs:
           path: ~/.cache/camoufox
           key: camoufox-${{ runner.os }}-${{ hashFiles('uv.lock') }}
 
+      # On a cache miss camoufox looks its release up through the GitHub API
+      # with no credentials, and a shared runner's address is often over the
+      # anonymous rate limit (403). It takes no token, but it calls through
+      # requests, which reads a netrc.
       - name: Run the camoufox tests on this job
         if: matrix.python-version == '3.13'
-        run: echo "PYTEST_ADDOPTS=--camoufox" >> "$GITHUB_ENV"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          echo "machine api.github.com login x-access-token password $GITHUB_TOKEN" > "$RUNNER_TEMP/netrc"
+          echo "NETRC=$RUNNER_TEMP/netrc" >> "$GITHUB_ENV"
+          echo "PYTEST_ADDOPTS=--camoufox" >> "$GITHUB_ENV"
 
       - name: Run tests
         run: uv run pytest -q -n auto
