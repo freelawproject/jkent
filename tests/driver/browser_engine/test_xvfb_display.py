@@ -18,6 +18,7 @@ import sys
 import threading
 import weakref
 from collections.abc import Callable
+from shutil import which
 from typing import Any, TypeVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -110,53 +111,115 @@ class TestSupported:
         monkeypatch.setattr("jkent.driver.xvfb.which", which)
         assert xvfb.supported() is True
 
-    def test_unsupported_without_xdpyinfo(
+
+class _FakeXvfb:
+    """Stand-in for ``subprocess.Popen`` that answers like Xvfb ``-displayfd``.
+
+    ``reports`` is written to the fd named after ``-displayfd``; with
+    ``hold_open`` the fake keeps its own copy of that fd, as a live server
+    that has not answered yet does.
+    """
+
+    def __init__(self, reports: bytes = b"", *, hold_open: bool = False):
+        self.reports = reports
+        self.hold_open = hold_open
+        self.argv: list[str] = []
+        self.pass_fds: tuple[int, ...] = ()
+        self.procs: list[MagicMock] = []
+        self.held: list[int] = []
+
+    def __call__(
+        self, argv: list[str], *, pass_fds: tuple[int, ...], **_k: Any
+    ) -> MagicMock:
+        self.argv, self.pass_fds = argv, pass_fds
+        fd = int(argv[argv.index("-displayfd") + 1])
+        if self.reports:
+            os.write(fd, self.reports)
+        if self.hold_open:
+            self.held.append(os.dup(fd))
+        proc = MagicMock(returncode=None)
+        self.procs.append(proc)
+        return proc
+
+    def close(self) -> None:
+        for fd in self.held:
+            os.close(fd)
+
+
+@pytest.fixture
+def linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(xvfb, "supported", lambda: True)
+
+
+@pytest.mark.usefixtures("linux")
+class TestStart:
+    def test_xvfb_picks_the_display_and_reports_it(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Readiness is probed with xdpyinfo, a separate package."""
-        monkeypatch.setattr(sys, "platform", "linux")
+        """No number is chosen here: a number picked before the spawn can be
+        taken by another server starting at the same moment."""
+        fake = _FakeXvfb(b"137\n")
+        monkeypatch.setattr(xvfb.subprocess, "Popen", fake)
+        display = xvfb.XvfbDisplay()
 
-        def which(name: str) -> str | None:
-            return "/usr/bin/Xvfb" if name == "Xvfb" else None
+        assert display.start() == ":137"
+        assert display.display == ":137"
+        fd = fake.argv[fake.argv.index("-displayfd") + 1]
+        assert fake.pass_fds == (int(fd),)
+        assert not any(arg.startswith(":") for arg in fake.argv)
 
-        monkeypatch.setattr("jkent.driver.xvfb.which", which)
-        assert xvfb.supported() is False
+    def test_a_server_that_exits_without_a_display_is_reaped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = _FakeXvfb()
+        monkeypatch.setattr(xvfb.subprocess, "Popen", fake)
 
+        with pytest.raises(RuntimeError, match="did not report a display"):
+            xvfb.XvfbDisplay().start()
+        (proc,) = fake.procs
+        proc.kill.assert_called_once()
 
-def test_a_readiness_probe_that_raises_kills_the_server(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(xvfb, "supported", lambda: True)
-    monkeypatch.setattr(xvfb.Path, "exists", _always(False))
-    proc = MagicMock()
-    monkeypatch.setattr(xvfb.subprocess, "Popen", _always(proc))
+    def test_a_server_that_never_answers_times_out(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A live server that never reports must not hang the start."""
+        fake = _FakeXvfb(b"13", hold_open=True)
+        monkeypatch.setattr(xvfb.subprocess, "Popen", fake)
+        monkeypatch.setattr(xvfb, "_START_TIMEOUT_S", 0.05)
+        try:
+            with pytest.raises(RuntimeError, match="did not report a display"):
+                xvfb.XvfbDisplay().start()
+        finally:
+            fake.close()
+        (proc,) = fake.procs
+        proc.kill.assert_called_once()
 
-    def probe_missing(*_a: Any, **_k: Any) -> Any:
-        raise FileNotFoundError("xdpyinfo")
+    def test_a_read_that_raises_kills_the_server(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = _FakeXvfb(b"137\n")
+        monkeypatch.setattr(xvfb.subprocess, "Popen", fake)
 
-    monkeypatch.setattr(xvfb.XvfbDisplay, "_wait_ready", probe_missing)
-    with pytest.raises(FileNotFoundError):
-        xvfb.XvfbDisplay().start()
-    proc.kill.assert_called_once()
+        def interrupted(*_a: Any, **_k: Any) -> str:
+            raise KeyboardInterrupt
 
+        monkeypatch.setattr(xvfb, "_read_display", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            xvfb.XvfbDisplay().start()
+        (proc,) = fake.procs
+        proc.kill.assert_called_once()
 
-def test_a_second_start_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Overwriting the running server's handle would orphan it."""
-    monkeypatch.setattr(xvfb, "supported", lambda: True)
-    monkeypatch.setattr(xvfb.Path, "exists", _always(False))
-    spawned: list[MagicMock] = []
-
-    def popen(*_a: Any, **_k: Any) -> MagicMock:
-        spawned.append(MagicMock())
-        return spawned[-1]
-
-    monkeypatch.setattr(xvfb.subprocess, "Popen", popen)
-    monkeypatch.setattr(xvfb.XvfbDisplay, "_wait_ready", _always(True))
-    display = xvfb.XvfbDisplay()
-    display.start()
-    with pytest.raises(RuntimeError, match="already started"):
+    def test_a_second_start_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Overwriting the running server's handle would orphan it."""
+        fake = _FakeXvfb(b"137\n")
+        monkeypatch.setattr(xvfb.subprocess, "Popen", fake)
+        display = xvfb.XvfbDisplay()
         display.start()
-    assert len(spawned) == 1
+        with pytest.raises(RuntimeError, match="already started"):
+            display.start()
+        assert len(fake.procs) == 1
 
 
 class TestWantsVirtualDisplay:
@@ -401,7 +464,8 @@ class TestEngineDisplayLifecycle:
 
 
 @pytest.mark.skipif(
-    not xvfb.supported(), reason="needs Linux + Xvfb + xdpyinfo"
+    not xvfb.supported() or which("xdpyinfo") is None,
+    reason="needs Linux + Xvfb + xdpyinfo",
 )
 def test_real_display_starts_answers_and_stops() -> None:
     """A real server comes up on the returned display and is gone after stop."""
