@@ -1115,10 +1115,14 @@ class PlaywrightTransport(Transport[WorkerPage]):
             The staged archive stream.
 
         Raises:
-            RuntimeError: If the request has a parent but the transport was
-                constructed without a DB.
+            RuntimeError: If the request has a parent to stage but the
+                transport was constructed without a DB.
         """
-        if queued.parent_request_id is not None and self._db is None:
+        if (
+            queued.parent_request_id is not None
+            and queued.request.via is not None
+            and self._db is None
+        ):
             raise RuntimeError(
                 "PlaywrightTransport.resolve_archive needs a DB reference to "
                 "stage a parent tab; construct with db=..."
@@ -1168,7 +1172,11 @@ class PlaywrightTransport(Transport[WorkerPage]):
         request = queued.request
 
         timeout_ms = self._timeout_ms(request.request.timeout)
-        if queued.parent_request_id is not None:
+        # As in ``resolve``: only a via is clicked or submitted on the
+        # parent's page; a via-less child records its parent for lineage
+        # only and downloads from its own URL (an archive step's children
+        # have a parent with no stored body to stage).
+        if queued.parent_request_id is not None and request.via is not None:
             staged = await self._stage_parent_tab(
                 page, queued.parent_request_id, timeout_ms=timeout_ms
             )
