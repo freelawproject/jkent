@@ -1394,9 +1394,10 @@ class PlaywrightTransport(Transport[WorkerPage]):
 
         A response listener runs throughout so the inline branch has the file's
         own response body to hand. If neither a download nor a usable inline
-        body materializes, the page the browser landed on (an HTML error or
-        login page) goes to the scraper's classifier, so a 404 fails the way
-        it does over HTTP; a page the classifier accepts raises a
+        body materializes, or the main frame landed on an HTML page with an
+        error status (whatever file it embeds), that page goes to the
+        scraper's classifier, so a 404 fails the way it does over HTTP; a
+        page the classifier accepts raises a
         :class:`TransientException` so the worker retries (mirroring the old
         ``expect_download`` timeout).
 
@@ -1504,27 +1505,37 @@ class PlaywrightTransport(Transport[WorkerPage]):
             deadline = loop.time() + timeout_s
             with contextlib.suppress(PlaywrightTimeoutError):
                 await page.wait_for_load_state("load", **wait_kwargs)
-            try:
-                inline = await self._stage_inline_stream(
-                    captured, timeout_s=max(deadline - loop.time(), 0.0)
-                )
-            except TimeoutError as exc:
-                # The browser keeps loading the file after we stop waiting.
-                # Best-effort: the timeout is the error worth reporting.
-                with contextlib.suppress(Exception):
-                    await page.evaluate("window.stop()")
-                raise TransientException(
-                    f"Inline archive body exceeded timeout of {timeout_s}s",
-                    url=page.url,
-                    kind=TransientKind.ARCHIVE,
-                ) from exc
-            if inline is not None:
-                return inline
+            landed = documents[-1] if documents else None
+            # A page the main frame landed on with an error status is the
+            # answer, even when it embeds a file (a help PDF in an iframe):
+            # that file was never the one requested.
+            if landed is None or landed in captured or landed.status < 400:
+                try:
+                    # The main frame's own file before any a sub-frame
+                    # loaded; the most recent first within each.
+                    inline = await self._stage_inline_stream(
+                        sorted(
+                            captured, key=lambda r: r.frame == page.main_frame
+                        ),
+                        timeout_s=max(deadline - loop.time(), 0.0),
+                    )
+                except TimeoutError as exc:
+                    # The browser keeps loading the file after we stop
+                    # waiting. Best-effort: the timeout is the error worth
+                    # reporting.
+                    with contextlib.suppress(Exception):
+                        await page.evaluate("window.stop()")
+                    raise TransientException(
+                        f"Inline archive body exceeded timeout of {timeout_s}s",
+                        url=page.url,
+                        kind=TransientKind.ARCHIVE,
+                    ) from exc
+                if inline is not None:
+                    return inline
 
             # No file: the browser is showing a page. Its status is the
             # scraper's to judge before the blanket retry below.
-            if documents:
-                landed = documents[-1]
+            if landed is not None:
                 self.classify_and_raise(
                     self._scraper,
                     request,

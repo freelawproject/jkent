@@ -39,6 +39,7 @@ from typing_extensions import override
 
 from jkent.common.decorators import step
 from jkent.common.exceptions import (
+    PersistentHTTPResponseException,
     ScraperConfigError,
     TransientException,
     TransientKind,
@@ -1962,6 +1963,71 @@ async def test_inline_archive_body_that_never_finishes_times_out() -> None:
 
     assert excinfo.value.kind is TransientKind.ARCHIVE
     assert page.evaluated == ["window.stop()"]
+
+
+async def test_inline_archive_error_page_is_not_its_embedded_file() -> None:
+    """A 404 page that embeds a PDF fails as a 404, not as the PDF.
+
+    The embedded file passes the inline-file test (a viewer page's PDF has
+    to); the page the browser landed on decides first.
+    """
+    url = "https://x/missing-doc"
+    page = _InlinePage(
+        [
+            _InlineResponse(url, "text/html", 404, _InlineFrame(), b"<html/>"),
+            _InlineResponse(
+                "https://x/static/help.pdf",
+                "application/pdf",
+                200,
+                _InlineFrame(),
+                b"%PDF-unrelated",
+            ),
+        ]
+    )
+    t = PlaywrightTransport(_Scraper())
+
+    with pytest.raises(PersistentHTTPResponseException) as excinfo:
+        await t._await_download_or_inline(
+            page,  # type: ignore[arg-type]
+            _archive_request(url),
+            page.navigate,
+            timeout_ms=1000,
+        )
+
+    assert excinfo.value.status_code == 404
+
+
+async def test_inline_archive_prefers_the_main_frames_file() -> None:
+    """The main frame's file wins over one a sub-frame loaded after it."""
+    url = "https://x/doc"
+    main = _InlineFrame()
+    page = _InlinePage(
+        [
+            _InlineResponse(url, "application/pdf", 200, main, b"%PDF-main"),
+            _InlineResponse(
+                "https://x/ad.pdf",
+                "application/pdf",
+                200,
+                _InlineFrame(),
+                b"%PDF-ad",
+            ),
+        ]
+    )
+    t = PlaywrightTransport(_Scraper())
+
+    stream = await t._await_download_or_inline(
+        page,  # type: ignore[arg-type]
+        _archive_request(url),
+        page.navigate,
+        timeout_ms=1000,
+    )
+
+    assert isinstance(stream, ArchiveStream)
+    try:
+        assert stream.url == url
+        assert b"".join([chunk async for chunk in stream]) == b"%PDF-main"
+    finally:
+        await t.finish_archiving(stream)
 
 
 # --- Crash recovery (browser-free) ----------------------------------------
