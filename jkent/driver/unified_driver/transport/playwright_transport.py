@@ -138,11 +138,12 @@ def _asserts_real_content(conditions: Sequence[AwaitCondition]) -> bool:
     """Whether an await list actually proves the scraper's content arrived.
 
     Only a *positive* condition does: a selector that must be attached or
-    visible, or a URL the page must reach. A ``hidden``/``detached`` selector
-    wait passes against a document that never had the element, and every load
-    state a real page reaches an interstitial reaches too — so a list made
-    only of those is satisfied by a Cloudflare challenge and cannot be raced
-    against an interstitial handler.
+    visible. A ``hidden``/``detached`` selector wait passes against a
+    document that never had the element, every load state a real page
+    reaches an interstitial reaches too, and a challenge is served at the
+    requested (or destination) URL, so a URL wait passes against it — so a
+    list made only of those is satisfied by a Cloudflare challenge and cannot
+    be raced against an interstitial handler.
 
     Pure and side-effect-free; see :meth:`PlaywrightTransport._race_await_lists`
     for what a false verdict changes.
@@ -154,11 +155,8 @@ def _asserts_real_content(conditions: Sequence[AwaitCondition]) -> bool:
         Whether at least one condition is positive.
     """
     return any(
-        (
-            isinstance(c, WaitForSelector)
-            and c.state not in _VACUOUS_SELECTOR_STATES
-        )
-        or isinstance(c, WaitForURL)
+        isinstance(c, WaitForSelector)
+        and c.state not in _VACUOUS_SELECTOR_STATES
         for c in conditions
     )
 
@@ -1004,8 +1002,9 @@ class PlaywrightTransport(Transport[WorkerPage]):
         #   * the empty list (a CFCAP scraper that just navigates)
         #   * a list whose every condition is vacuously satisfiable — a
         #     ``state="hidden"``/``"detached"`` selector wait passes when the
-        #     element is simply absent, and a load-state wait passes because a
-        #     challenge page reaches load/networkidle like any other document.
+        #     element is simply absent, a load-state wait passes because a
+        #     challenge page reaches load/networkidle like any other document,
+        #     and a URL wait passes because the challenge sits at that URL.
         # Letting either race meant the scraper "won" instantly and we
         # snapshotted the challenge as content: six requests in the CA
         # calctapp_1st run died as persistent HTTP 403 with the challenge HTML

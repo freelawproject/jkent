@@ -1400,6 +1400,43 @@ async def test_resolve_honours_wait_for_url(
     assert resp.url == f"{base}/done"
 
 
+async def test_a_url_wait_does_not_outrace_an_interstitial() -> None:
+    """A challenge served at the awaited URL is handled, not snapshotted.
+
+    The URL wait and the handler's marker both pass at once against the
+    challenge page; a URL proves nothing about the content, so the handler
+    wins.
+    """
+
+    class _ChallengeAtUrl:
+        async def wait_for_url(self, _url: str, **_kwargs: object) -> None:
+            return None
+
+        async def wait_for_selector(
+            self, _selector: str, **_kwargs: object
+        ) -> None:
+            return None
+
+    class _Handler(InterstitialHandler):
+        def waitlist(self) -> list[WaitCondition]:
+            return [WaitForSelector("#challenge", state="attached")]
+
+        async def navigate_through(self, page: Page) -> None:
+            return None
+
+    handler = _Handler()
+    t = PlaywrightTransport(_Scraper())
+    t._interstitial_handlers = [handler]
+
+    winner = await t._race_await_lists(
+        _ChallengeAtUrl(),  # type: ignore[arg-type]
+        [WaitForURL("**/case/*")],
+        timeout_ms=1000,
+    )
+
+    assert winner is handler
+
+
 async def test_resolve_honours_wait_for_timeout(
     nav_transport: PlaywrightTransport,
     memory_session_factory: async_sessionmaker[AsyncSession],
