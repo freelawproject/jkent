@@ -167,11 +167,6 @@ class PoolWorker:
         # evidence appears mid-``_execute_one`` but is reported from
         # ``_handle_one``'s finally, and a worker runs one request at a time.
         self._server_answered = False
-        # The exception the in-flight request failed with, if any — stashed
-        # by _handle_one's arms (same instance-state rationale as
-        # _server_answered) and read by _report_outcome, which extracts the
-        # HTTP signal (status, Retry-After) for the rate limiter.
-        self._outcome_exc: Exception | None = None
         # The request in hand's turn in its rate-limit lane: reserved when
         # the request is claimed (or taken at the gate, for a strictly
         # serial worker), started at the gate, finished with the response.
@@ -389,7 +384,6 @@ class PoolWorker:
         # I/O, so neither is evidence the site is up; ``_execute_one`` flips
         # this the moment a real resolve returns.
         self._server_answered = False
-        self._outcome_exc = None
         with (
             obs.labeled(step=step_name),
             obs.request_span(
@@ -414,17 +408,14 @@ class PoolWorker:
                 raise  # propagate, stops the run
             except TransientException as e:
                 outcome = obs.Outcome.TRANSIENT
-                self._outcome_exc = e
                 await self._handle_transient(request_id, request, e)
             except SpeculationHTTPFailure as e:
                 outcome = obs.Outcome.SPECULATION_HTTP
                 self._server_answered = True
-                self._outcome_exc = e
                 await self._handle_speculation_http(request_id, request, e)
             except PersistentHTTPResponseException as e:
                 outcome = obs.Outcome.PERSISTENT_HTTP
                 self._server_answered = True
-                self._outcome_exc = e
                 # Classifier said this status is persistent: no retry. Persist
                 # the observed response (body/headers travel on the exception)
                 # so the failure is inspectable from the run db.
@@ -442,7 +433,6 @@ class PoolWorker:
                 await self._fail_request(request_id, e, e.url)
             except PersistentException as e:
                 outcome = obs.Outcome.PERSISTENT
-                self._outcome_exc = e
                 # A scraper assumption or config violation: the site (or the
                 # scraper) is wrong in a way retrying cannot fix, and it is
                 # not server distress — so no retry and no breaker signal.
@@ -461,7 +451,6 @@ class PoolWorker:
                 )
             except Exception as e:
                 outcome = obs.Outcome.ERROR
-                self._outcome_exc = e
                 logger.exception(
                     "Worker %d error processing request %d",
                     self.worker_id,
@@ -626,6 +615,12 @@ class PoolWorker:
         Sets :attr:`_server_answered` as soon as a resolve returns, so
         :meth:`_report_outcome` can credit the breaker even when a later step
         (the step) is what failed.
+
+        Raises:
+            HTTPResponseAssumptionException: A classified transient HTTP
+                failure of the resolve, once its lane has heard it.
+            PersistentHTTPResponseException: A persistent one, likewise.
+            SpeculationHTTPFailure: A persistent one on a probe, likewise.
         """
         # Everything before the resolve is pre-execute wait: the lease (a
         # poisoned browser handle is rebuilt there, which can take seconds),
@@ -674,7 +669,7 @@ class PoolWorker:
             # when the request was claimed, so starting it normally returns
             # at once; with none reserved (a strictly serial worker, or a
             # direct call) the request waits for its lane here. The same
-            # limiter hears the outcome (``_report_outcome``). The ``none``
+            # limiter hears the outcome (``_report_rate_feedback``). The ``none``
             # lane and replay pace through a NoopRateLimiter.
             with obs.phase(obs.Phase.CIRCUIT_BREAKER_GATE):
                 await self._circuit_breaker.gate()
@@ -707,6 +702,18 @@ class PoolWorker:
                             queued,
                             await_conditions=self._await_conditions(step_name),
                         )
+            except (
+                HTTPResponseAssumptionException,
+                PersistentHTTPResponseException,
+                SpeculationHTTPFailure,
+            ) as e:
+                # The lane hears a classified HTTP failure the moment it
+                # arrives, before the turn ends and before any retry
+                # bookkeeping: other workers pace on it from then on, and
+                # an adaptive pause runs from the response, not from after
+                # a serial worker's retry idle.
+                self._report_rate_feedback(e)
+                raise
             finally:
                 # The lane's turn ends with the response, or without one: a
                 # reactive lane rests from here, not from the end of the
@@ -877,9 +884,9 @@ class PoolWorker:
             await self._compactors.record(step_name)
 
     def _report_outcome(self, outcome: obs.Outcome) -> None:
-        """Tell the circuit breaker and rate limiter how one request went.
+        """Tell the circuit breaker how one request went.
 
-        The single notification site, reached from ``_handle_one``'s
+        The single breaker notification site, reached from ``_handle_one``'s
         ``finally`` so every arm — including ones added later — reports
         exactly once. Two independent facts decide the signal:
 
@@ -894,11 +901,8 @@ class PoolWorker:
         and a pre-resolved request never touched the network, and an
         unclassified crash before a resolve says nothing about the site.
 
-        The rate limiter's feedback (:meth:`RateLimiter.record_response`)
-        is reported here too, from the stashed ``_outcome_exc`` to the
-        limiter of the request's ``_turn`` — the lane that paced it — so
-        every classified HTTP failure — transient, persistent, or a failed
-        speculation probe — reaches its own lane exactly once.
+        The rate limiter's feedback is not here: it is time-sensitive, so
+        :meth:`_report_rate_feedback` reports it where the resolve fails.
 
         Speculation tracking and compactor accounting are deliberately NOT
         here: both are success-path-only and both are order-sensitive
@@ -911,24 +915,27 @@ class PoolWorker:
             self._circuit_breaker.record_success()
         elif outcome in self.BREAKER_FAILURE_OUTCOMES:
             self._circuit_breaker.record_failure()
-        # The request's lane hears every classified HTTP failure — status
-        # and any Retry-After — so an adaptive limiter can slow that lane
-        # down. Static limiters inherit the no-op default. The persistent
-        # arm matters too: a scraper that reclassifies 429 as persistent is
-        # still being throttled. A turn that never started means the
-        # request was never sent, so it has no HTTP outcome to report.
-        exc = self._outcome_exc
+
+    def _report_rate_feedback(
+        self,
+        exc: HTTPResponseAssumptionException
+        | PersistentHTTPResponseException
+        | SpeculationHTTPFailure,
+    ) -> None:
+        """Tell the request's lane about a classified HTTP failure.
+
+        The lane hears the status and any Retry-After so an adaptive
+        limiter can slow it down; static limiters inherit the no-op
+        default. The persistent kinds matter too: a scraper that
+        reclassifies 429 as persistent is still being throttled. A turn
+        that never started means the request was never sent, so it has no
+        HTTP outcome to report.
+
+        Args:
+            exc: The failure the resolve raised.
+        """
         turn = self._turn
-        if (
-            turn is not None
-            and turn.started
-            and isinstance(
-                exc,
-                HTTPResponseAssumptionException
-                | PersistentHTTPResponseException
-                | SpeculationHTTPFailure,
-            )
-        ):
+        if turn is not None and turn.started:
             turn.limiter.record_response(
                 exc.status_code,
                 retry_after=exc.retry_after,
