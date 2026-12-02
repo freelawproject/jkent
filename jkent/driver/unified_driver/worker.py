@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from sqlalchemy.exc import OperationalError
 
@@ -56,6 +56,14 @@ logger = logging.getLogger(__name__)
 
 #: Outcomes of a probe that found nothing: stored, completed, no step.
 _MISSES = frozenset({SpeculationOutcome.MISS, SpeculationOutcome.STOPPED})
+
+
+class _TrackOutcome(Protocol):
+    """``SpeculationManager.track_outcome``, as the worker calls it."""
+
+    def __call__(
+        self, request: Request, response: Response, *, rejected: bool = False
+    ) -> Awaitable[SpeculationOutcome | None]: ...
 
 
 class PoolWorker:
@@ -154,10 +162,9 @@ class PoolWorker:
         self._compactors = collaborators.compactors
         self._error_sink = collaborators.error_sink
         speculation = collaborators.speculation
-        self._track_speculation: (
-            Callable[[Request, Response], Awaitable[SpeculationOutcome | None]]
-            | None
-        ) = speculation.track_outcome if speculation is not None else None
+        self._track_speculation: _TrackOutcome | None = (
+            speculation.track_outcome if speculation is not None else None
+        )
         self._speculation_stopped: Callable[[Request], bool] | None = (
             speculation.has_stopped if speculation is not None else None
         )
@@ -580,11 +587,13 @@ class PoolWorker:
                 url=e.url,
                 request=request,
             )
+            # The classifier refused it, even where the status is 2xx: it
+            # sees the body, so a soft-error page can come back 200.
             await self._store_miss(
                 request_id,
                 request,
                 response,
-                await track_speculation(request, response),
+                await track_speculation(request, response, rejected=True),
             )
 
     async def _store_miss(

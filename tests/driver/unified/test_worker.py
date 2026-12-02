@@ -25,7 +25,7 @@ import sqlite3
 from collections import deque
 from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2370,6 +2370,68 @@ async def test_speculation_http_failure_on_non_speculative_is_failed() -> None:
     assert sink.failed_ids == [1]
     assert storage.completed == []
     assert sink.failed[0][2] == "https://example.com/p"
+
+
+@dataclass
+class _RecordingTracker:
+    """Speculation tracker that records how each outcome was reported."""
+
+    reports: list[tuple[int, bool]] = field(default_factory=list)
+
+    async def track_outcome(
+        self, request: Request, response: Response, *, rejected: bool = False
+    ) -> SpeculationOutcome | None:
+        self.reports.append((response.status_code, rejected))
+        return SpeculationOutcome.MISS
+
+    def has_stopped(self, request: Request) -> bool:
+        return False
+
+
+async def test_probe_rejected_on_its_200_body_is_tracked_as_rejected() -> None:
+    """A probe ``classify`` refused is a miss even when the status is 200."""
+    request = replace(
+        _make_request(),
+        is_speculative=True,
+        speculation_tracking_id=1,
+        speculative_index=2,
+    )
+    soft_error = Response(
+        status_code=200,
+        headers={},
+        content=b"No such record",
+        text="No such record",
+        url=request.request.url,
+        request=request,
+    )
+    tracker = _RecordingTracker()
+    storage = RecordingStorage()
+    executor = RecordingExecutor()
+    worker = PoolWorker(
+        1,
+        _collabs(
+            queue=_single_request_queue(request),
+            transport=FailingTransport(
+                SpeculationHTTPFailure(
+                    status_code=200,
+                    url=request.request.url,
+                    debug_response=soft_error,
+                )
+            ),
+            rate_limiter=NoopRateLimiter(),
+            executor=executor,
+            storage=storage,
+            stop_event=asyncio.Event(),
+            scraper=StubScraper(),
+            speculation=tracker,  # type: ignore[arg-type]
+        ),
+    )
+
+    await worker.run()
+
+    assert tracker.reports == [(200, True)]
+    assert executor.completed == []
+    assert storage.completed == [1]
 
 
 async def test_non_serial_does_not_idle_after_transient(
