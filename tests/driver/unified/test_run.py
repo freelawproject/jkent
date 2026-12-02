@@ -33,10 +33,12 @@ from jkent.common.decorators import entry, step
 from jkent.common.exceptions import (
     PersistentHTTPResponseException,
     RequestTimeoutException,
+    ScraperConfigError,
 )
 from jkent.common.speculative import Speculative
 from jkent.data_types import (
     BaseScraper,
+    CappedPace,
     DriverRequirement,
     HttpMethod,
     HTTPRequestParams,
@@ -779,6 +781,63 @@ async def test_a_refused_open_writes_nothing(tmp_path: Path) -> None:
         assert await _status_counts(db) == {"in_progress": 1}
     finally:
         await engine.dispose()
+
+
+def _laned_scraper(*lanes: str) -> BaseScraper[dict[str, Any]]:
+    """A scraper declaring *lanes* in that order, seeding one request on
+    lane ``b``. Every call builds the same scraper name, so each opens the
+    others' databases."""
+
+    class _LanedScraper(TrivialScraper):
+        named_rate_limits = {lane: CappedPace(seconds=0.01) for lane in lanes}
+
+        @entry(dict)
+        @override
+        def start(self) -> Generator[Request, None, None]:
+            yield Request(
+                request=HTTPRequestParams(
+                    method=HttpMethod.GET, url=f"{self.BASE_URL}/b"
+                ),
+                step="parse",
+                rate_limit="b",
+            )
+
+    return _LanedScraper()
+
+
+async def test_a_resume_keeps_the_lane_order_the_run_stored(
+    tmp_path: Path,
+) -> None:
+    """A stored lane code means what it meant when the row was written,
+    whatever order ``named_rate_limits`` is in now; a stored lane the
+    scraper no longer declares refuses the open."""
+    db_path = tmp_path / "run.db"
+
+    def open_with(*lanes: str) -> ScrapeRun:
+        return ScrapeRun(
+            _laned_scraper(*lanes),
+            db_path,
+            transport=SpyTransport(),
+            config=RunConfig(rate_limited=False),
+        )
+
+    first = open_with("a", "b")
+    await first.open()
+    await first.aclose()
+
+    reordered = open_with("b", "a")
+    await reordered.open()
+    try:
+        queue = reordered.collaborators.queue
+        dequeued = await queue.get_next_request()
+        assert dequeued is not None
+        assert dequeued.request.rate_limit == "b"
+        queue.request_done()
+    finally:
+        await reordered.aclose()
+
+    with pytest.raises(ScraperConfigError, match="no longer declares"):
+        await open_with("b").open()
 
 
 # --- Retrying a run that failed before seeding ---------------------------
