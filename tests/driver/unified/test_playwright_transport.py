@@ -1821,6 +1821,44 @@ async def test_resolve_archive_form_submit_swallowed_button_downloads(
         await server.runner.cleanup()
 
 
+async def test_resolve_archive_via_less_child_of_unstored_parent_downloads(
+    nav_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A via-less archive child goes to its own URL, whatever its parent stored.
+
+    Its parent is there for lineage only, like a no-via child in ``resolve``:
+    an archive step's own children have a parent with no stored body.
+    """
+    body = b"%PDF-1.7\nchained\n"
+    server = await serve_archive_download(body)
+    try:
+        sf = memory_session_factory
+        parent_id = await _insert_request_row(sf, f"{server.base_url}/a.pdf")
+        file_url = f"{server.base_url}/file.bin"
+        child_id = await _insert_request_row(sf, file_url)
+        request = Request(
+            request=HTTPRequestParams(method=HttpMethod.GET, url=file_url),
+            step="collect",
+            archive=True,
+        )
+        handle = await nav_transport.acquire(0)
+        stream = await nav_transport.resolve_archive(
+            handle,
+            QueuedRequest(
+                request=request,
+                request_id=child_id,
+                parent_request_id=parent_id,
+            ),
+        )
+        try:
+            assert b"".join([chunk async for chunk in stream]) == body
+        finally:
+            await nav_transport.finish_archiving(stream)
+    finally:
+        await server.aclose()
+
+
 # --- Crash recovery (browser-free) ----------------------------------------
 
 
