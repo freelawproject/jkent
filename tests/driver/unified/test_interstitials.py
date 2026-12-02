@@ -1162,6 +1162,38 @@ class TestCloudflareConcurrentOSClick:
         assert not listeners
 
     @pytest.mark.asyncio
+    async def test_self_cleared_challenge_is_left_alone(self) -> None:
+        """A managed challenge that passed by itself needs no solve.
+
+        The shell is gone and nothing interactive will ever render, so
+        waiting for a widget only burns the timeouts, and the reload that
+        follows throws away the content the page already has.
+        """
+        handler = CloudflareHandler()
+        page = self._clickable_page()
+        never = asyncio.Event()
+
+        async def _never(**_kw: Any) -> None:
+            await never.wait()
+
+        absent = _permissive_locator()
+        absent.wait_for = AsyncMock(side_effect=_never)
+
+        def _locator(selector: str) -> MagicMock:
+            if selector == CloudflareHandler._CHALLENGE_SHELL:
+                return _permissive_locator()  # detached: already gone
+            return absent
+
+        page.locator = MagicMock(side_effect=_locator)
+        page.keyboard.press = AsyncMock()
+        xdotool = AsyncMock(return_value=True)
+        with patch.object(CloudflareHandler, "_run_xdotool", xdotool):
+            await asyncio.wait_for(handler.navigate_through(page), timeout=1.0)
+        page.reload.assert_not_awaited()
+        page.keyboard.press.assert_not_awaited()
+        xdotool.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_clicks_are_serialised(self) -> None:
         """Two workers must never interleave raise/move/click.
 

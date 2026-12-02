@@ -57,8 +57,9 @@ _FactoryT = TypeVar("_FactoryT", bound=Callable[[], "InterstitialHandler"])
 
 #: Where keyboard focus is, relative to the Turnstile mount.
 _FocusState = Literal["widget", "elsewhere", "unverifiable"]
-#: Which interactive shape a Cloudflare challenge rendered.
-_Interactive = Literal["button", "widget"]
+#: Which interactive shape a Cloudflare challenge rendered, or ``"cleared"``
+#: if it passed by itself first (a managed challenge can).
+_Interactive = Literal["button", "widget", "cleared"]
 
 
 async def _first_success(*waiters: Coroutine[Any, Any, T]) -> T | None:
@@ -780,6 +781,9 @@ class CloudflareHandler(InterstitialHandler):
         # widget iframe can still be loading. Acting here is what made the old
         # Tab+Space land on a spinner.
         target = await self._await_interactive(page)
+        if target == "cleared":
+            logger.info("Cloudflare challenge cleared without input")
+            return
 
         # Nothing rendered even after the interactive wait: the page loaded while
         # its window was occluded, so its challenge never ran at all (Firefox
@@ -794,6 +798,9 @@ class CloudflareHandler(InterstitialHandler):
             if not await self._refresh_stale_challenge(page):
                 return
             target = await self._await_interactive(page)
+            if target == "cleared":
+                logger.info("Cloudflare challenge cleared without input")
+                return
 
         if target == "button":
             logger.info(
@@ -1004,8 +1011,8 @@ class CloudflareHandler(InterstitialHandler):
             logger.info("Cloudflare orchestrator ready (2 flow-POST 200s)")
         elif outcome is not None:
             logger.info(
-                "Cloudflare challenge rendered its %s (saw %d flow-POST "
-                "200s); past readiness",
+                "Cloudflare challenge past readiness without the signal "
+                "(%s seen, %d flow-POST 200s)",
                 outcome,
                 flow.count,
             )
@@ -1020,17 +1027,15 @@ class CloudflareHandler(InterstitialHandler):
     async def _await_interactive(self, page: Page) -> _Interactive | None:
         """Wait for whichever interactive shape this challenge rendered.
 
-        Returns ``"button"`` for the click-gated variant, ``"widget"`` once
-        the Turnstile response input attaches, or ``None`` if neither shows
-        up — in which case Tab+Space is still attempted, since a widget can
         Args:
             page: The live page showing the challenge.
 
         Returns:
             ``"button"`` for the click-gated variant, ``"widget"`` once the
-            Turnstile response input attaches, or ``None`` if neither shows
-            up — in which case Tab+Space is still attempted, since a widget
-            can be present and functional without either marker resolving.
+            Turnstile response input attaches, ``"cleared"`` if the challenge
+            shell went away first, or ``None`` if none of these happens — in
+            which case Tab+Space is still attempted, since a widget can be
+            present and functional without either marker resolving.
         """
         shape = await _first_success(
             *self._interactive_waiters(page, self._INTERACTIVE_TIMEOUT_MS)
@@ -1068,7 +1073,16 @@ class CloudflareHandler(InterstitialHandler):
             )
             return "widget"
 
-        return [_button(), _widget()]
+        # A managed challenge can pass by itself after detection, leaving
+        # real content with neither shape on it. Listed last: of shapes
+        # seen at once, a rendered one is the one to act on.
+        async def _cleared() -> _Interactive:
+            await page.locator(self._CHALLENGE_SHELL).first.wait_for(
+                state="detached", timeout=timeout_ms
+            )
+            return "cleared"
+
+        return [_button(), _widget(), _cleared()]
 
     async def _challenge_cleared(
         self, page: Page, timeout_ms: int | None = None
