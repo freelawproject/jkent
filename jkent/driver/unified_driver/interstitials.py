@@ -1228,9 +1228,15 @@ class CloudflareHandler(InterstitialHandler):
             )
         except TimeoutError:
             logger.warning("xdotool %s timed out", " ".join(args))
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
             return False
+        finally:
+            # A timeout or a cancelled worker leaves the child running; a hung
+            # ``mousemove --sync`` would otherwise outlive the run on a shared
+            # display. Reaped too, so it does not linger as a zombie.
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
         if proc.returncode != 0:
             logger.warning(
                 "xdotool %s failed (rc=%s): %s",
