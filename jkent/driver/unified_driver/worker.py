@@ -809,7 +809,9 @@ class PoolWorker:
             headers=dict(stream.headers),
             content=b"",
             text="",
-            url=request.request.url,
+            # Where the body came from, after any redirect, as a fetched
+            # response records it.
+            url=stream.url,
             request=request,
             file_url=written.file_url,
             file_size=written.file_size,

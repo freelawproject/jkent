@@ -861,7 +861,11 @@ async def test_skipped_archive_bypasses_gate_and_network() -> None:
 
 class _ChunkStream(ArchiveStream):
     def __init__(self, chunks: list[bytes]) -> None:
-        super().__init__(status_code=200, headers={}, url="https://e/f.pdf")
+        # Served from somewhere other than the requested URL, as after a
+        # followed redirect.
+        super().__init__(
+            status_code=200, headers={}, url="https://cdn.e/f.pdf"
+        )
         self._chunks = chunks
 
     async def _iterate(self) -> AsyncIterator[bytes]:
@@ -932,6 +936,7 @@ async def test_downloaded_archive_carries_its_size_and_digest(
     assert Path(response.file_url).read_bytes() == body
     assert response.file_size == len(body)
     assert response.content_hash == hashlib.sha256(body).hexdigest()
+    assert response.url == "https://cdn.e/f.pdf"  # the final URL
 
 
 @dataclass
