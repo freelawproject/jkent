@@ -274,6 +274,7 @@ class _FakeDisplay:
         self.display: str | None = None
         self.started = 0
         self.stopped = 0
+        self.stopped_on: list[threading.Thread] = []
 
     def start(self) -> str:
         self.started += 1
@@ -282,6 +283,7 @@ class _FakeDisplay:
 
     def stop(self) -> None:
         self.stopped += 1
+        self.stopped_on.append(threading.current_thread())
         self.display = None
 
 
@@ -461,6 +463,39 @@ class TestEngineDisplayLifecycle:
                 break
             await asyncio.sleep(0.01)
         assert (fake.started, fake.stopped) == (1, 1)
+        assert threading.current_thread() not in fake.stopped_on
+
+    async def test_the_display_is_stopped_off_the_event_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A wedged server can take seconds to die; other runs share the loop."""
+        fake = _FakeDisplay()
+        monkeypatch.setattr(xvfb, "XvfbDisplay", _always(fake))
+        engine = self._engine_with(fake)
+        monkeypatch.setattr(engine, "_open", AsyncMock())
+
+        async with engine.acquire():
+            pass
+        assert fake.stopped == 1
+        assert threading.current_thread() not in fake.stopped_on
+
+    async def test_a_failed_start_is_cleaned_up_off_the_event_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _Boom(_FakeDisplay):
+            @override
+            def start(self) -> str:
+                raise RuntimeError("no free display")
+
+        boom = _Boom()
+        monkeypatch.setattr(xvfb, "XvfbDisplay", _always(boom))
+        engine = self._engine_with(boom)
+        monkeypatch.setattr(engine, "_open", AsyncMock())
+
+        async with engine.acquire():
+            pass
+        assert boom.stopped == 1
+        assert threading.current_thread() not in boom.stopped_on
 
 
 @pytest.mark.skipif(
