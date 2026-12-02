@@ -89,9 +89,9 @@ class TestSubmitElement:
         submit = await prepare_form_submit(page, via, URL)
         # Stub the real submit: a navigation here would leave the page.
         await page.evaluate(
-            "() => { const f = document.querySelector('form#f');"
-            " f.submit = () => { window.__submitted = true; };"
-            " f.requestSubmit = () => { window.__submitted = true; }; }"
+            "() => { const p = HTMLFormElement.prototype;"
+            " p.submit = () => { window.__submitted = true; };"
+            " p.requestSubmit = () => { window.__submitted = true; }; }"
         )
 
         await submit()
@@ -123,9 +123,9 @@ class TestEventTargetBranch:
         )
         submit = await prepare_form_submit(page, via, URL)
         await page.evaluate(
-            "() => { const f = document.querySelector('form#f');"
-            " f.submit = () => { window.__via = 'submit'; };"
-            " f.requestSubmit = (b) => {"
+            "() => { const p = HTMLFormElement.prototype;"
+            " p.submit = () => { window.__via = 'submit'; };"
+            " p.requestSubmit = (b) => {"
             "   window.__via = 'requestSubmit:' + (b && b.name); }; }"
         )
         await submit()
@@ -169,9 +169,9 @@ class TestNoSubmitControl:
         await page.set_content(self._FORM)
         submit = await prepare_form_submit(page, self._via(None), URL)
         await page.evaluate(
-            "() => { const f = document.querySelector('form#f');"
-            " f.submit = () => { window.__via = 'submit'; };"
-            " f.requestSubmit = (b) => {"
+            "() => { const p = HTMLFormElement.prototype;"
+            " p.submit = () => { window.__via = 'submit'; };"
+            " p.requestSubmit = (b) => {"
             "   window.__via = 'requestSubmit:' + b; }; }"
         )
 
@@ -222,8 +222,8 @@ class TestImageSubmit:
         )
         submit = await prepare_form_submit(page, via, URL)
         await page.evaluate(
-            "() => { const f = document.querySelector('form#f');"
-            " f.requestSubmit = (b) => { window.__via = b && b.name; }; }"
+            "() => { const p = HTMLFormElement.prototype;"
+            " p.requestSubmit = (b) => { window.__via = b && b.name; }; }"
         )
 
         await submit()
@@ -320,6 +320,37 @@ class TestSubmitsWhatHttpPosts:
         )
 
         assert browser == http == "q=new&go=1"
+
+    @pytest.mark.parametrize(
+        ("controls", "expected"),
+        [
+            (
+                "<input type='hidden' name='__EVENTTARGET' value='grid'>"
+                "<input name='submit' value='s'>",
+                "__EVENTTARGET=grid&submit=s",
+            ),
+            (
+                "<input name='requestSubmit' value='r'>"
+                "<button name='go' value='1'>Go</button>",
+                "requestSubmit=r&go=1",
+            ),
+        ],
+        ids=["submit", "requestSubmit"],
+    )
+    async def test_a_control_shadowing_a_form_method_still_submits(
+        self, page: Page, controls: str, expected: str
+    ) -> None:
+        """A named control shadows the form method of the same name.
+
+        ``form.submit`` is then the ``<input>``, and calling it raises a
+        ``TypeError`` that surfaces as a bare ``PlaywrightError``, which
+        ``execute_via_navigation`` does not map to a transient.
+        """
+        http, browser = await self._bodies(
+            page, f"<form method='post' action='/target'>{controls}</form>"
+        )
+
+        assert browser == http == expected
 
 
 #: Each forwarded call: method name, positional and keyword arguments.

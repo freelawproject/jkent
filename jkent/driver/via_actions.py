@@ -137,17 +137,26 @@ async def execute_via_navigation(
 # ``submit_selector``. ``closest('form')`` covers those (the submitter was
 # found inside the form), and a click is the last resort: better a submit
 # that does nothing than a ``TypeError`` surfacing as a bare PlaywrightError,
-# which ``execute_via_navigation`` does not map to a transient.
+# which ``execute_via_navigation`` does not map to a transient. The form
+# methods are called off the prototype: a control named ``submit`` or
+# ``requestSubmit`` shadows the form's own property of that name.
 _SUBMIT_WITH = """(btn) => {
     const form = btn.form || btn.closest('form');
     if (!form) {
         btn.click();
     } else if (btn.type === 'submit' || btn.type === 'image') {
-        form.requestSubmit(btn);
+        HTMLFormElement.prototype.requestSubmit.call(form, btn);
     } else {
-        form.submit();
+        HTMLFormElement.prototype.submit.call(form);
     }
 }"""
+
+#: ``form.requestSubmit()`` and ``form.submit()``, called off the prototype
+#: as in ``_SUBMIT_WITH``.
+_REQUEST_SUBMIT = (
+    "(form) => HTMLFormElement.prototype.requestSubmit.call(form)"
+)
+_POST_BACK = "(form) => HTMLFormElement.prototype.submit.call(form)"
 
 
 #: The form's first submit control, as ``Form.submit`` picks one when no
@@ -247,7 +256,7 @@ async def prepare_form_submit(
             # No submit control at all: the HTTP transport posts the fields
             # alone, as a submit with no submitter does.
             async def submit_alone() -> None:
-                await form.evaluate("(form) => form.requestSubmit()")
+                await form.evaluate(_REQUEST_SUBMIT)
 
             return submit_alone
         if submitter is None:
@@ -264,7 +273,7 @@ async def prepare_form_submit(
         return submit
 
     async def post_back() -> None:
-        await form.evaluate("(form) => form.submit()")
+        await form.evaluate(_POST_BACK)
 
     return post_back
 
