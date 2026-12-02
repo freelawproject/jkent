@@ -1859,6 +1859,111 @@ async def test_resolve_archive_via_less_child_of_unstored_parent_downloads(
         await server.aclose()
 
 
+class _InlineFrame:
+    """A fake frame for the inline-render archive tests."""
+
+
+class _InlineResponse:
+    """A fake Playwright response the inline-render branch can capture."""
+
+    def __init__(
+        self,
+        url: str,
+        content_type: str,
+        status: int,
+        frame: _InlineFrame,
+        body: bytes | None,
+    ) -> None:
+        self.url = url
+        self.status = status
+        self.headers = {"content-type": content_type}
+        self.frame = frame
+        self.request = self
+        self._body = body
+
+    def is_navigation_request(self) -> bool:
+        return True
+
+    async def body(self) -> bytes:
+        if self._body is None:
+            # Headers arrived; the body never finishes.
+            await asyncio.Event().wait()
+        assert self._body is not None
+        return self._body
+
+
+class _InlinePage:
+    """A fake page whose trigger navigates the main frame to ``responses``.
+
+    The first response is the main frame's document.
+    """
+
+    def __init__(self, responses: list[_InlineResponse]) -> None:
+        self.main_frame = responses[0].frame
+        self.url = responses[0].url
+        self.evaluated: list[str] = []
+        self._responses = responses
+        self._listeners: dict[str, list[Callable[[Any], None]]] = {}
+
+    def on(self, event: str, listener: Callable[[Any], None]) -> None:
+        self._listeners.setdefault(event, []).append(listener)
+
+    def remove_listener(
+        self, event: str, listener: Callable[[Any], None]
+    ) -> None:
+        self._listeners[event].remove(listener)
+
+    async def wait_for_load_state(self, *_a: object, **_kw: object) -> None:
+        return None
+
+    async def evaluate(self, script: str) -> None:
+        self.evaluated.append(script)
+
+    async def navigate(self) -> None:
+        for listener in self._listeners["request"]:
+            listener(self._responses[0])
+        for resp in self._responses:
+            for listener in self._listeners["response"]:
+                listener(resp)
+        for listener in self._listeners["framenavigated"]:
+            listener(self.main_frame)
+
+
+def _archive_request(url: str) -> Request:
+    return Request(
+        request=HTTPRequestParams(method=HttpMethod.GET, url=url),
+        step="collect",
+        archive=True,
+    )
+
+
+async def test_inline_archive_body_that_never_finishes_times_out() -> None:
+    """A stalled inline file fails the attempt at the request's timeout.
+
+    ``Response.body()`` has no deadline of its own; the download branch
+    bounds ``download.path()`` the same way.
+    """
+    url = "https://x/a.pdf"
+    page = _InlinePage(
+        [_InlineResponse(url, "application/pdf", 200, _InlineFrame(), None)]
+    )
+    t = PlaywrightTransport(_Scraper())
+
+    with pytest.raises(TransientException) as excinfo:
+        await asyncio.wait_for(
+            t._await_download_or_inline(
+                page,  # type: ignore[arg-type]
+                _archive_request(url),
+                page.navigate,
+                timeout_ms=200,
+            ),
+            timeout=5,
+        )
+
+    assert excinfo.value.kind is TransientKind.ARCHIVE
+    assert page.evaluated == ["window.stop()"]
+
+
 # --- Crash recovery (browser-free) ----------------------------------------
 
 
