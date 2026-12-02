@@ -205,11 +205,10 @@ class TestImageSubmit:
 
         Replaying the button through ``fill()`` raised "Input of type image
         cannot be filled", a bare ``PlaywrightError`` that fails the request
-        with its retry budget untouched. The click point is the button's own
-        to send: filled in too, it would go twice, the second time as hidden
-        inputs. Without a ``submit_selector``, ``Form.submit`` counts the
-        image button as the form's first submit control, so the browser's
-        default submitter must too.
+        with its retry budget untouched. The click point must go once, at
+        the button's place. Without a ``submit_selector``, ``Form.submit``
+        counts the image button as the form's first submit control, so the
+        browser's default submitter must too.
         """
         await page.set_content(
             "<form id='f'><input type='text' name='q' value='x'>"
@@ -223,19 +222,17 @@ class TestImageSubmit:
         )
         submit = await prepare_form_submit(page, via, URL)
         await page.evaluate(
-            "() => { const p = HTMLFormElement.prototype;"
-            " p.requestSubmit = (b) => { window.__via = b && b.name; }; }"
+            "() => { HTMLFormElement.prototype.requestSubmit = function (b) {"
+            "   window.__via = b && b.id;"
+            "   window.__sent = Array.from(new FormData(this, b)); }; }"
         )
 
         await submit()
 
         assert await page.evaluate("() => window.__via") == "img"
-        assert (
-            await page.evaluate(
-                "() => document.querySelectorAll('input[type=hidden]').length"
-            )
-            == 0
-        )
+        assert await page.evaluate("() => window.__sent") == [
+            list(pair) for pair in via.field_data
+        ]
 
 
 class TestSubmitsWhatHttpPosts:
@@ -473,6 +470,63 @@ class TestSubmitsWhatHttpPosts:
             page,
             "<form method='post' action='/target'>"
             f"{controls}<button>Go</button></form>",
+            data,
+        )
+
+        assert browser == http == expected
+
+    @pytest.mark.parametrize(
+        ("controls", "data", "expected"),
+        [
+            (
+                "<input name='q' value='a'>"
+                "<input type='image' name='img' alt='Go'>",
+                {"img.x": "10", "img.y": "20"},
+                "q=a&img.x=10&img.y=20",
+            ),
+            (
+                "<input name='q' value='a'>"
+                "<input type='image' name='img' alt='Go'>"
+                "<input name='t' value='z'>",
+                {"img.x": "10", "img.y": "20"},
+                "q=a&img.x=10&img.y=20&t=z",
+            ),
+            (
+                "<input type='hidden' name='img.x' value='h1'>"
+                "<input type='hidden' name='img.y' value='h2'>"
+                "<input type='image' name='img' alt='Go'>",
+                None,
+                "img.x=h1&img.y=h2&img.x=0&img.y=0",
+            ),
+            (
+                "<input name='q' value='a'><input type='image' alt='Go'>",
+                {"x": "3"},
+                "q=a&x=3&y=0",
+            ),
+        ],
+        ids=[
+            "override",
+            "override before a field",
+            "same-named fields first",
+            "unnamed",
+        ],
+    )
+    async def test_an_image_submitters_click_point(
+        self,
+        page: Page,
+        controls: str,
+        data: Mapping[str | Selector, str | list[str | None]] | None,
+        expected: str,
+    ) -> None:
+        """The image button's click point is the one ``field_data`` gives it.
+
+        Left to the button, the point was always ``0``/``0``, whatever the
+        override, and the pair dropped from ``field_data`` as the button's
+        own could be a same-named field's.
+        """
+        http, browser = await self._bodies(
+            page,
+            f"<form method='post' action='/target'>{controls}</form>",
             data,
         )
 

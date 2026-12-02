@@ -230,20 +230,16 @@ async def prepare_form_submit(
     )
     by_button = bool(via.submit_selector) or not event_target
     selector = via.submit_selector or _DEFAULT_SUBMITTER
-    field_data = via.field_data
     submitter: ElementHandle | None = None
     if by_button:
         # Looked up before the fill, which needs it: the submitter sends its
-        # own pair, so it holds a position among its name's values. An
-        # image submitter sends its own click point.
+        # own pair, so it holds a position among its name's values.
         submitter = await form.query_selector(selector)
         if submitter is not None:
-            field_data = _without_click_point(
-                field_data, await submitter.evaluate(_IMAGE_NAME)
-            )
+            await submitter.evaluate(_IMAGE_AS_FIELDS)
     try:
         await fill_form_fields(
-            form, field_data, submitter=submitter, timeout_ms=timeout_ms
+            form, via.field_data, submitter=submitter, timeout_ms=timeout_ms
         )
     except PlaywrightTimeoutError as exc:
         # A control that never became fillable, not a navigation that never
@@ -287,37 +283,28 @@ async def prepare_form_submit(
     return post_back
 
 
-#: The submitter's ``name`` if it is an image button, else ``null``.
-_IMAGE_NAME = "(el) => el.type === 'image' ? el.name : null"
-
-
-def _without_click_point(
-    field_data: FieldData, image: str | None
-) -> FieldData:
-    """``field_data`` less the click point an image submitter sends itself.
-
-    ``Form.submit`` posts an image button's ``name.x``/``name.y`` (bare
-    ``x``/``y`` when it is unnamed) as an adjacent pair at the button's
-    place. Submitted through ``requestSubmit``, the button sends that pair
-    on its own, so filling it in too would send it twice, the second time as
-    hidden inputs at the form's end.
-
-    Args:
-        field_data: The ``(name, value)`` pairs the HTTP transport posts.
-        image: The image submitter's name, or ``None`` when the submitter
-            is not an image button.
-
-    Returns:
-        The pairs to fill.
-    """
-    if image is None:
-        return field_data
-    prefix = f"{image}." if image else ""
-    point = (f"{prefix}x", f"{prefix}y")
-    for i in range(len(field_data) - 1):
-        if (field_data[i][0], field_data[i + 1][0]) == point:
-            return [*field_data[:i], *field_data[i + 2 :]]
-    return field_data
+#: Stand an image submitter's click point in as fields at its place.
+#: ``Form.submit`` posts the button's ``name.x``/``name.y`` (bare ``x``/``y``
+#: when it is unnamed) at the button's position, as ``0``/``0`` unless an
+#: override changed them, while ``requestSubmit`` always sends the point the
+#: button was clicked at, ``0``/``0``. As hidden inputs, the pair is filled
+#: like any other field; the button, now an unnamed submit button, still
+#: submits the form (with its ``formaction`` and the like) but sends nothing.
+_IMAGE_AS_FIELDS = """(btn) => {
+    if (btn.type !== "image") {
+        return;
+    }
+    const prefix = btn.name ? `${btn.name}.` : "";
+    for (const axis of ["x", "y"]) {
+        const input = document.createElement("input");
+        input.type = "hidden";
+        input.name = prefix + axis;
+        input.value = "0";
+        btn.before(input);
+    }
+    btn.removeAttribute("name");
+    btn.type = "submit";
+}"""
 
 
 async def wait_for_required_element(
