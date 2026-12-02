@@ -220,7 +220,8 @@ def _is_plain_get(params: HTTPRequestParams) -> bool:
     """Whether a bare ``goto`` to ``params.url`` sends this request as built.
 
     A navigation is a GET with no body; anything else needs a page to submit
-    it from (a via on a staged parent).
+    it from (a via on a staged parent). An empty ``json`` value (``{}``,
+    ``[]``, ``0``) is still a body, which the HTTP transport sends.
 
     Args:
         params: The request to check.
@@ -229,7 +230,9 @@ def _is_plain_get(params: HTTPRequestParams) -> bool:
         Whether it is a GET with no ``data`` or ``json`` body.
     """
     return (
-        params.method is HttpMethod.GET and not params.data and not params.json
+        params.method is HttpMethod.GET
+        and not params.data
+        and params.json is None
     )
 
 
