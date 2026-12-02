@@ -282,8 +282,18 @@ class CamoufoxEngine(BrowserEngine):
 
         if self._wants_virtual_display():
             display = xvfb.XvfbDisplay()
-            # Blocking (spawn + wait for the server), so keep it off the loop.
-            starting = asyncio.ensure_future(asyncio.to_thread(display.start))
+
+            def _start() -> str:
+                # Blocking (spawn + wait for the server), and so is stopping
+                # a server that a failed start() left behind: keep both off
+                # the loop, which other runs share.
+                try:
+                    return display.start()
+                except BaseException:
+                    display.stop()  # idempotent
+                    raise
+
+            starting = asyncio.ensure_future(asyncio.to_thread(_start))
             try:
                 await asyncio.shield(starting)
             except asyncio.CancelledError:
@@ -292,12 +302,11 @@ class CamoufoxEngine(BrowserEngine):
                 def _reap(fut: asyncio.Future[str]) -> None:
                     if not fut.cancelled():
                         fut.exception()  # retrieved: no "never retrieved" noise
-                    display.stop()
+                    fut.get_loop().run_in_executor(None, display.stop)
 
                 starting.add_done_callback(_reap)
                 raise
             except Exception:  # degrade, don't fail the run
-                display.stop()  # idempotent; reaps anything start() left
                 # A run without a private display still works; it just cannot
                 # OS-click reliably with more than one browser, which
                 # CloudflareHandler reports for itself.
@@ -316,8 +325,9 @@ class CamoufoxEngine(BrowserEngine):
             # After the browser, not before: the display has to outlive it (and
             # every rolling restart in between).
             if self._display is not None:
-                self._display.stop()
-                self._display = None
+                running, self._display = self._display, None
+                # Shielded: a cancelled exit must still stop the server.
+                await asyncio.shield(asyncio.to_thread(running.stop))
 
     async def _open_context(self) -> BrowserContext:
         """Open a fresh ``AsyncCamoufox`` from the captured launch kwargs.
