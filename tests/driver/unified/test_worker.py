@@ -66,6 +66,7 @@ from jkent.driver.unified_driver.circuit_breaker import Breaker
 from jkent.driver.unified_driver.compaction import Compactors
 from jkent.driver.unified_driver.persistence import RowOnlyErrorSink
 from jkent.driver.unified_driver.rate_limiter import (
+    AdaptiveRateLimiter,
     CappedPaceLimiter,
     NoopRateLimiter,
     RateLimiter,
@@ -1690,6 +1691,146 @@ async def test_unclassified_failure_does_not_feed_rate_limiter() -> None:
     await worker.run()
 
     assert limiter.records == []
+
+
+class _OrderLoggingLimiter(RecordingRateLimiter):
+    def __init__(self, log: list[str]) -> None:
+        super().__init__()
+        self.log = log
+
+    @override
+    def record_response(
+        self,
+        status_code: int,
+        *,
+        retry_after: float | None = None,
+        url: str | None = None,
+        sent_at: float | None = None,
+    ) -> None:
+        self.log.append("record_response")
+
+
+@dataclass
+class _OrderLoggingStorage(_RetryStorage):
+    log: list[str] = field(default_factory=list)
+
+    @override
+    async def handle_retry(
+        self, request_id: int, error: Exception
+    ) -> float | None:
+        self.log.append("handle_retry")
+        return await super().handle_retry(request_id, error)
+
+
+async def test_rate_feedback_precedes_retry_bookkeeping() -> None:
+    """The lane hears pushback before the worker's own database writes.
+
+    Other workers claim on the lane's pace as soon as the turn ends; a
+    report left until after the retry is stored lets them send at the old
+    pace meanwhile.
+    """
+    log: list[str] = []
+    worker = PoolWorker(
+        1,
+        _collabs(
+            queue=_single_request_queue(_make_request()),
+            transport=FailingTransport(
+                HTTPResponseAssumptionException(
+                    429, [200], "https://example.com/p", retry_after=5.0
+                )
+            ),
+            rate_limiter=_OrderLoggingLimiter(log),
+            executor=RecordingExecutor(),
+            storage=_OrderLoggingStorage(delay=None, log=log),
+            stop_event=asyncio.Event(),
+            scraper=StubScraper(),
+            error_sink=RecordingSink(),
+        ),
+    )
+
+    await worker.run()
+
+    assert log == ["record_response", "handle_retry"]
+
+
+@dataclass
+class _FakeTime:
+    now: float = 1000.0
+
+    def time(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += max(seconds, 0.0)
+
+
+async def test_serial_worker_waits_retry_after_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A serial retry after a 429 is sent Retry-After later, not twice that.
+
+    The serial idle already waits the retry delay, which storage floors at
+    Retry-After; the lane's pause must run from the response, not from
+    after that idle.
+    """
+    clock = _FakeTime()
+    sends: list[float] = []
+
+    class _ThrottleOnceTransport(_OkTransport):
+        @override
+        async def resolve(
+            self,
+            handle: object,
+            queued: QueuedRequest,
+            await_conditions: Sequence[AwaitCondition] = (),
+        ) -> Response:
+            sends.append(clock.now)
+            if len(sends) == 1:
+                raise HTTPResponseAssumptionException(
+                    429, [200], "https://example.com/p", retry_after=10.0
+                )
+            return _make_response(queued.request)
+
+    queue = _single_request_queue(_make_request())
+
+    @dataclass
+    class _RequeueStorage(RecordingStorage):
+        @override
+        async def handle_retry(
+            self, request_id: int, error: Exception
+        ) -> float | None:
+            queue._items.append(request_id)
+            return 10.0
+
+    async def fake_sleep_unless_stopped(
+        stop_event: asyncio.Event, delay: float
+    ) -> bool:
+        clock.now += delay
+        return False
+
+    monkeypatch.setattr(
+        worker_module, "sleep_unless_stopped", fake_sleep_unless_stopped
+    )
+    worker = PoolWorker(
+        1,
+        _collabs(
+            queue=queue,
+            transport=_ThrottleOnceTransport(),
+            rate_limiter=AdaptiveRateLimiter(
+                1.0, clock=clock.time, sleep=clock.sleep
+            ),
+            executor=RecordingExecutor(),
+            storage=_RequeueStorage(),
+            stop_event=asyncio.Event(),
+            scraper=_SerialScraper(),
+            error_sink=RecordingSink(),
+        ),
+    )
+
+    await worker.run()
+
+    assert len(sends) == 2
+    assert sends[1] - sends[0] == pytest.approx(10.0)
 
 
 async def test_outcome_state_does_not_leak_between_requests() -> None:
