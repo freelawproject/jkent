@@ -298,7 +298,12 @@ def parse_proxy_for_playwright(proxy_url: str) -> dict[str, str]:
     if not parts.scheme or not parts.hostname:
         raise ValueError(f"Invalid proxy URL: {proxy_url!r}")
 
-    server = f"{parts.scheme}://{parts.hostname}"
+    # ``hostname`` strips an IPv6 literal's brackets, which the URL needs
+    # back before a port can follow it.
+    host = parts.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    server = f"{parts.scheme}://{host}"
     if parts.port is not None:
         server += f":{parts.port}"
 

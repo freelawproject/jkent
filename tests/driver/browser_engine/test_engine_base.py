@@ -58,12 +58,22 @@ from jkent.driver.browser_engine.engines.base import (
             "http://alice@proxy.example",
             {"server": "http://proxy.example", "username": "alice"},
         ),
+        ("http://[::1]:8080", {"server": "http://[::1]:8080"}),
+        (
+            "socks5://alice:s3cret@[2001:db8::1]",
+            {
+                "server": "socks5://[2001:db8::1]",
+                "username": "alice",
+                "password": "s3cret",
+            },
+        ),
     ],
 )
 def test_proxy_url_becomes_playwright_dict(
     url: str, expected: dict[str, str]
 ) -> None:
-    """Credentials leave the server URL and come back percent-decoded."""
+    """Credentials leave the server URL and come back percent-decoded; an
+    IPv6 host keeps its brackets."""
     assert parse_proxy_for_playwright(url) == expected
 
 
