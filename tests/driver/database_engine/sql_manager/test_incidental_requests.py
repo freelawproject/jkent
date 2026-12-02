@@ -701,3 +701,152 @@ class TestIncidentalRequestRecord:
             )
         )
         assert r.compression_ratio == 0.25
+
+
+class TestIncidentalHeaderInterning:
+    """Request headers are stored once per distinct text, not per capture.
+
+    A browser sends the same few header sets on most of a crawl's
+    sub-requests; measured on a production run they were 1.4GB across 1.3M
+    captures, 11% distinct.
+    """
+
+    @staticmethod
+    async def _header_ids(
+        sql_manager: SQLManager, ids: list[int]
+    ) -> list[int | None]:
+        async with sql_manager.session_factory() as session:
+            rows = await session.execute(
+                sa.select(
+                    sa.column("id"), sa.column("headers_id")
+                ).select_from(sa.table("incidental_requests"))
+            )
+            by_id = dict(rows.tuples().all())
+        return [by_id[i] for i in ids]
+
+    @staticmethod
+    async def _header_rows(sql_manager: SQLManager) -> int:
+        async with sql_manager.session_factory() as session:
+            return (
+                await session.execute(
+                    sa.text("SELECT COUNT(*) FROM incidental_request_headers")
+                )
+            ).scalar_one()
+
+    async def test_identical_headers_share_one_row(
+        self, sql_manager: SQLManager, insert_request: InsertRequest
+    ) -> None:
+        first = await _create_parent_request(insert_request)
+        second = await _create_parent_request(insert_request)
+        accept = '{"accept":"*/*","user-agent":"UA"}'
+        json_ = '{"accept":"application/json","user-agent":"UA"}'
+
+        ids = await sql_manager.replace_incidental_requests(
+            first,
+            [
+                _capture(
+                    url="https://cdn.example.com/a.js", headers_json=accept
+                ),
+                _capture(
+                    url="https://cdn.example.com/b.js", headers_json=accept
+                ),
+                _capture(url="https://api.example.com/x", headers_json=json_),
+                _capture(url="https://cdn.example.com/c.js"),
+            ],
+        )
+        # A later batch finds the row an earlier one stored.
+        ids += await sql_manager.replace_incidental_requests(
+            second,
+            [
+                _capture(
+                    url="https://cdn.example.com/d.js", headers_json=accept
+                )
+            ],
+        )
+
+        a, b, x, none, d = await self._header_ids(sql_manager, ids)
+        assert a is not None and a == b == d
+        assert x is not None and x != a
+        assert none is None
+        assert await self._header_rows(sql_manager) == 2
+
+    async def test_header_order_is_part_of_the_identity(
+        self, sql_manager: SQLManager, insert_request: InsertRequest
+    ) -> None:
+        """The text is interned as captured: the browser's order is kept."""
+        parent_id = await _create_parent_request(insert_request)
+        texts = ['{"a":"1","b":"2"}', '{"b":"2","a":"1"}']
+
+        await sql_manager.replace_incidental_requests(
+            parent_id,
+            [
+                _capture(url=f"https://x.example/{t}", headers_json=t)
+                for t in texts
+            ],
+        )
+
+        records = await sql_manager.get_incidental_requests(parent_id)
+        assert [r.headers_json for r in records] == texts
+        assert await self._header_rows(sql_manager) == 2
+
+    async def test_read_api_returns_each_captures_headers(
+        self, sql_manager: SQLManager, insert_request: InsertRequest
+    ) -> None:
+        parent_id = await _create_parent_request(insert_request)
+        texts = ['{"accept":"*/*"}', None, '{"accept":"*/*"}', '{"x":"y"}']
+
+        ids = await sql_manager.replace_incidental_requests(
+            parent_id,
+            [
+                _capture(
+                    b"body" if n % 2 else None,
+                    url=f"https://x.example/{n}",
+                    headers_json=text,
+                    started_at_ns=n,
+                )
+                for n, text in enumerate(texts)
+            ],
+        )
+
+        records = await sql_manager.get_incidental_requests(parent_id)
+        assert [r.headers_json for r in records] == texts
+        for ir_id, text in zip(ids, texts, strict=True):
+            record = await sql_manager.get_incidental_request_by_id(ir_id)
+            assert record is not None and record.headers_json == text
+
+    async def test_a_batch_interns_its_headers_in_a_bounded_number_of_statements(
+        self, sql_manager: SQLManager, insert_request: InsertRequest
+    ) -> None:
+        """Interning costs a fixed number of statements per batch, not per row.
+
+        The capture path writes a navigation's whole batch at once; a probe
+        per capture would double its round trips.
+        """
+        parent_id = await _create_parent_request(insert_request)
+        captures = [
+            _capture(
+                url=f"https://x.example/{n}",
+                headers_json=f'{{"variant":"{n % 5}"}}',
+            )
+            for n in range(60)
+        ]
+        statements: list[str] = []
+
+        def record(*args: Any) -> None:
+            if not args[2].startswith("BEGIN"):
+                statements.append(args[2])
+
+        engine = sql_manager.engine.sync_engine
+        sa.event.listen(engine, "before_cursor_execute", record)
+        try:
+            await sql_manager.replace_incidental_requests(parent_id, captures)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record)
+
+        interning = [
+            s for s in statements if "incidental_request_headers" in s
+        ]
+        assert len(interning) <= 2, interning
+        # The DELETE, one INSERT per capture, and the interning.
+        assert len(statements) <= 1 + len(captures) + 2, statements
+        assert await self._header_rows(sql_manager) == 5

@@ -104,6 +104,16 @@ CREATE TABLE errors (
 	FOREIGN KEY(request_id) REFERENCES requests (id) ON DELETE CASCADE
 );
 
+-- table: incidental_request_headers
+CREATE TABLE incidental_request_headers (
+	id INTEGER NOT NULL,
+	headers_md5 BLOB NOT NULL,
+	headers_json VARCHAR NOT NULL,
+	PRIMARY KEY (id),
+	CONSTRAINT uq_irh_headers_md5 UNIQUE (headers_md5),
+	CONSTRAINT ck_incidental_request_headers_headers_json_valid CHECK (json_valid(headers_json))
+);
+
 -- table: incidental_request_storage
 CREATE TABLE incidental_request_storage (
 	id INTEGER NOT NULL,
@@ -126,7 +136,7 @@ CREATE TABLE incidental_requests (
 	resource_type VARCHAR NOT NULL,
 	method VARCHAR NOT NULL,
 	url VARCHAR NOT NULL,
-	headers_json VARCHAR,
+	headers_id INTEGER,
 	body BLOB,
 	status_code INTEGER,
 	failure_reason VARCHAR,
@@ -135,8 +145,8 @@ CREATE TABLE incidental_requests (
 	from_cache BOOLEAN,
 	created_at DATETIME DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
 	storage_id INTEGER,
-	CONSTRAINT ck_incidental_requests_headers_json_valid CHECK (json_valid(headers_json)),
 	FOREIGN KEY(parent_request_id) REFERENCES requests (id) ON DELETE CASCADE,
+	FOREIGN KEY(headers_id) REFERENCES incidental_request_headers (id),
 	FOREIGN KEY(storage_id) REFERENCES incidental_request_storage (id)
 );
 
