@@ -83,6 +83,7 @@ markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "generative: marks tests that use hypothesis property-based testing",
     "duplicate: marks tests that duplicate another test's assertion (for future cleanup)",
+    "camoufox: launches a real camoufox; skipped unless pytest runs with --camoufox",
 ]
 filterwarnings = [
     "ignore:'count' is passed as positional argument:DeprecationWarning",
