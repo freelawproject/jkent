@@ -1401,6 +1401,89 @@ async def test_resolve_honours_wait_for_url(
     assert resp.url == f"{base}/done"
 
 
+async def test_resolve_status_is_the_snapshotted_documents(
+    nav_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    serve_routes: ServeRoutes,
+) -> None:
+    """A page that script-redirects to a 404 fails as that 404.
+
+    The status describes the document the snapshot was taken of, not the
+    one the navigation first answered with.
+    """
+
+    async def start(_request: web.Request) -> web.Response:
+        return web.Response(
+            text=(
+                "<html><body><script>"
+                "setTimeout(() => { location.href = '/gone'; }, 100);"
+                "</script></body></html>"
+            ),
+            content_type="text/html",
+        )
+
+    async def gone(_request: web.Request) -> web.Response:
+        return web.Response(
+            status=404,
+            text="<html><body>not found</body></html>",
+            content_type="text/html",
+        )
+
+    base = await serve_routes({"/start": start, "/gone": gone})
+    url = f"{base}/start"
+    rid = await _insert_request_row(memory_session_factory, url)
+
+    handle = await nav_transport.acquire(0)
+    with pytest.raises(PersistentHTTPResponseException) as excinfo:
+        await nav_transport.resolve(
+            handle,
+            QueuedRequest(request=_request_for(url), request_id=rid),
+            await_conditions=(WaitForURL("**/gone", timeout=5000),),
+        )
+
+    assert excinfo.value.status_code == 404
+    assert excinfo.value.url == f"{base}/gone"
+
+
+async def test_resolve_status_follows_a_script_redirect_off_an_error(
+    nav_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    serve_routes: ServeRoutes,
+) -> None:
+    """A 404 shell that script-redirects to real content succeeds."""
+
+    async def shell(_request: web.Request) -> web.Response:
+        return web.Response(
+            status=404,
+            text=(
+                "<html><body><script>"
+                "location.href = '/content';"
+                "</script></body></html>"
+            ),
+            content_type="text/html",
+        )
+
+    async def content(_request: web.Request) -> web.Response:
+        return web.Response(
+            text="<html><body><div id='c'>real</div></body></html>",
+            content_type="text/html",
+        )
+
+    base = await serve_routes({"/shell": shell, "/content": content})
+    url = f"{base}/shell"
+    rid = await _insert_request_row(memory_session_factory, url)
+
+    handle = await nav_transport.acquire(0)
+    resp = await nav_transport.resolve(
+        handle,
+        QueuedRequest(request=_request_for(url), request_id=rid),
+        await_conditions=(WaitForSelector("#c", timeout=5000),),
+    )
+
+    assert resp.status_code == 200
+    assert resp.url == f"{base}/content"
+
+
 async def test_a_url_wait_does_not_outrace_an_interstitial() -> None:
     """A challenge served at the awaited URL is handled, not snapshotted.
 
@@ -2033,6 +2116,16 @@ async def test_inline_archive_prefers_the_main_frames_file() -> None:
 # --- Crash recovery (browser-free) ----------------------------------------
 
 
+class _EventlessPage:
+    """A fake page's event registry, for fakes that fire no events."""
+
+    def on(self, _event: str, _listener: object) -> None:
+        return None
+
+    def remove_listener(self, _event: str, _listener: object) -> None:
+        return None
+
+
 class _RecoveryTransport(PlaywrightTransport):
     """Transport with a browser-free rebuild step for recovery tests.
 
@@ -2147,7 +2240,7 @@ async def test_resolve_snapshots_dom_on_timeout() -> None:
     carrying that snapshot for the worker to persist before retrying.
     """
 
-    class _FakePage:
+    class _FakePage(_EventlessPage):
         url = "https://example.com/x"
 
         def __init__(self) -> None:
@@ -2233,7 +2326,7 @@ async def test_resolve_via_timeout_snapshots_like_a_plain_one(
     propagates as it was raised.
     """
 
-    class _FakePage:
+    class _FakePage(_EventlessPage):
         url = "https://example.com/parent"
 
         def __init__(self) -> None:
@@ -2315,7 +2408,7 @@ async def test_resolve_goto_honors_request_timeout() -> None:
     falls back to the transport's own timeout (never Playwright's default).
     """
 
-    class _FakePage:
+    class _FakePage(_EventlessPage):
         url = "https://example.com/x"
 
         def __init__(self) -> None:
@@ -2384,7 +2477,7 @@ async def test_await_conditions_without_a_timeout_use_the_requests(
     loop, and the race against an interstitial handler's waitlist.
     """
 
-    class _FakePage:
+    class _FakePage(_EventlessPage):
         url = "https://example.com/x"
 
         def __init__(self) -> None:
@@ -2476,7 +2569,7 @@ async def test_resolve_snapshot_is_the_dom_as_utf8() -> None:
         "<body>caf\xe9</body></html>"
     )
 
-    class _FakePage:
+    class _FakePage(_EventlessPage):
         url = "https://example.com/x"
 
         async def set_extra_http_headers(self, _headers: object) -> None:
