@@ -65,8 +65,9 @@ async def _first_success(*waiters: Coroutine[Any, Any, T]) -> T | None:
     """The result of the first waiter to finish without raising.
 
     Races the waiters; one that raises (typically a timeout) drops out
-    rather than ending the race. None if every waiter raised. The losers
-    are cancelled and awaited before returning.
+    rather than ending the race. None if every waiter raised. Of waiters
+    that finish in the same step, the one listed first wins. The losers are
+    cancelled and awaited before returning.
 
     Args:
         *waiters: The coroutines to race.
@@ -81,7 +82,7 @@ async def _first_success(*waiters: Coroutine[Any, Any, T]) -> T | None:
             done, pending = await asyncio.wait(
                 pending, return_when=asyncio.FIRST_COMPLETED
             )
-            for task in done:
+            for task in (task for task in tasks if task in done):
                 exc = task.exception()
                 if exc is None:
                     return task.result()
@@ -980,18 +981,35 @@ class CloudflareHandler(InterstitialHandler):
 
         ``flow`` is a watch armed before whatever fires those POSTs (a
         reload); without one, a watch is armed here, which only sees POSTs
-        that have not happened yet.
+        that have not happened yet. So the wait also ends once the challenge
+        has rendered something interactive: readiness comes before that, and
+        a watch armed too late would otherwise sit out the whole timeout on
+        a widget that is already up.
         """
         if flow is None:
             with self._flow_watch(page) as flow:
                 await self._await_flow_readiness(page, flow)
             return
-        try:
+
+        async def _ready() -> Literal["ready"]:
             await asyncio.wait_for(
                 flow.ready.wait(), timeout=self._READY_TIMEOUT_MS / 1000
             )
+            return "ready"
+
+        outcome = await _first_success(
+            _ready(), *self._interactive_waiters(page, self._READY_TIMEOUT_MS)
+        )
+        if outcome == "ready":
             logger.info("Cloudflare orchestrator ready (2 flow-POST 200s)")
-        except TimeoutError:
+        elif outcome is not None:
+            logger.info(
+                "Cloudflare challenge rendered its %s (saw %d flow-POST "
+                "200s); past readiness",
+                outcome,
+                flow.count,
+            )
+        else:
             logger.warning(
                 "Cloudflare flow-POST readiness signal never fired in %ds "
                 "(saw %d matching response(s)); continuing anyway",
@@ -1014,20 +1032,9 @@ class CloudflareHandler(InterstitialHandler):
             up — in which case Tab+Space is still attempted, since a widget
             can be present and functional without either marker resolving.
         """
-
-        async def _button() -> _Interactive:
-            await page.locator(self._VERIFY_BUTTON).first.wait_for(
-                state="visible", timeout=self._INTERACTIVE_TIMEOUT_MS
-            )
-            return "button"
-
-        async def _widget() -> _Interactive:
-            await page.locator(self._RESPONSE_INPUT).first.wait_for(
-                state="attached", timeout=self._INTERACTIVE_TIMEOUT_MS
-            )
-            return "widget"
-
-        shape = await _first_success(_button(), _widget())
+        shape = await _first_success(
+            *self._interactive_waiters(page, self._INTERACTIVE_TIMEOUT_MS)
+        )
         if shape is None:
             logger.warning(
                 "Cloudflare challenge rendered neither a verify button nor a "
@@ -1035,6 +1042,33 @@ class CloudflareHandler(InterstitialHandler):
                 self._INTERACTIVE_TIMEOUT_MS // 1000,
             )
         return shape
+
+    def _interactive_waiters(
+        self, page: Page, timeout_ms: int
+    ) -> list[Coroutine[Any, Any, _Interactive]]:
+        """One waiter per interactive shape, for :func:`_first_success`.
+
+        Args:
+            page: The live page showing the challenge.
+            timeout_ms: How long each waiter waits.
+
+        Returns:
+            The waiters, each returning the shape it saw.
+        """
+
+        async def _button() -> _Interactive:
+            await page.locator(self._VERIFY_BUTTON).first.wait_for(
+                state="visible", timeout=timeout_ms
+            )
+            return "button"
+
+        async def _widget() -> _Interactive:
+            await page.locator(self._RESPONSE_INPUT).first.wait_for(
+                state="attached", timeout=timeout_ms
+            )
+            return "widget"
+
+        return [_button(), _widget()]
 
     async def _challenge_cleared(
         self, page: Page, timeout_ms: int | None = None
