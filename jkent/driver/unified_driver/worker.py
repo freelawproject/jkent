@@ -217,9 +217,12 @@ class PoolWorker:
         its lane and waits for the lane at the gate instead: there, order
         matters more than throughput.
 
+        A pre-resolved request is never sent, so it takes no turn and waits
+        for no lane: it is claimed even when no lane is ready.
+
         Returns:
-            The claimed request, or ``None`` when no lane is ready or no
-            ready lane has one.
+            The claimed request, or ``None`` when no ready lane has one and
+            no pre-resolved request is waiting.
         """
         if self._strictly_serial:
             return await self._queue.get_next_request()
@@ -229,8 +232,8 @@ class PoolWorker:
             self._lanes_not_asked = [
                 name for name in limiters if name not in ready
             ]
-            if not ready:
-                return None
+            # With no lane ready this still asks: a pre-resolved request
+            # is claimed whatever its lane.
             if len(ready) == len(limiters):
                 result = await self._queue.get_next_request()
             else:

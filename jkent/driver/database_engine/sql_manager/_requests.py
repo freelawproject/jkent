@@ -258,14 +258,17 @@ def next_pending_id(
     best of those wins, so a deep backlog in a lane that is not being asked
     for is never walked and the only sort is over one row per lane.
 
-    With *rate_limits*, those are the lanes searched. Without, the lanes
+    With *rate_limits*, those are the lanes searched, plus the pre-resolved
+    rows of every lane: one is never sent, so no lane holds it back. Their
+    best is one search of ``idx_requests_preresolved``. Without, the lanes
     are every lane with a pending row, read off the same index by
     :func:`_pending_lanes` — not the scraper's lane table, so a row whose
     lane the table does not name is still claimed, and fails loudly where
     its lane is decoded, rather than sitting pending forever.
 
     Args:
-        rate_limits: Lane codes to claim from; ``None`` for any lane.
+        rate_limits: Lane codes to claim from; ``None`` for any lane. An
+            empty sequence claims pre-resolved rows only.
 
     Returns:
         The select yielding that one id, if any row qualifies.
@@ -282,7 +285,14 @@ def next_pending_id(
         )
         for code in rate_limits
     ]
-    best = sa.union_all(*best_per_lane).subquery()
+    best_preresolved = select(
+        select(Request.id, Request.priority)
+        .where(*_dequeuable(), Request.preresolved.is_(True))
+        .order_by(Request.priority.asc(), Request.id.asc())
+        .limit(1)
+        .subquery()
+    )
+    best = sa.union_all(*best_per_lane, best_preresolved).subquery()
     return (
         select(best.c.id)
         .order_by(best.c.priority.asc(), best.c.id.asc())
@@ -446,14 +456,13 @@ class RequestQueueMixin(SQLManagerBase):
 
         Args:
             rate_limits: Lane codes to claim from (``requests.rate_limit``);
-                ``None`` claims from any lane. An empty sequence claims
-                nothing.
+                ``None`` claims from any lane. A pre-resolved row is
+                claimed whatever its lane, so an empty sequence claims
+                pre-resolved rows only.
 
         Returns:
             :class:`DequeuedRow`, or None if no row qualifies.
         """
-        if rate_limits is not None and not rate_limits:
-            return None
         async with self._write_session() as session:
             stmt = transition_stmt(
                 RequestStatus.PENDING,

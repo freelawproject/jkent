@@ -370,7 +370,9 @@ class RequestQueue:
         Args:
             lanes: Rate-limit lane names to claim from; ``None`` for any
                 lane. A worker passes the lanes that can send now, so a
-                request is only claimed when its lane is ready for it.
+                request is only claimed when its lane is ready for it. A
+                pre-resolved request is never sent, so it is claimed
+                whatever lanes are passed, none included.
 
         Returns:
             :class:`Dequeued`, or None if no request qualifies.
