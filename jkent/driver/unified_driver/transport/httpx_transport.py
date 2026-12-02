@@ -256,7 +256,9 @@ def _translate(
     :class:`TransientException` of kind ``SITE_DEGRADED``. Any other
     ``httpx2.TransportError`` (connection reset, a server that hangs up,
     DNS failure, and a response h11 rejects as malformed) becomes a
-    :class:`TransientException` of kind ``NETWORK``. A proxy that refuses
+    :class:`TransientException` of kind ``NETWORK``, except a certificate
+    that fails verification: retrying meets the same certificate, so that
+    is a :class:`ScraperConfigError`. A proxy that refuses
     the request is the run's configuration, a :class:`ScraperConfigError`;
     one that cannot reach the site is ``NETWORK``. (A redirect
     to a scheme we cannot fetch is the site's too; :meth:`HttpxTransport._send`
@@ -314,11 +316,46 @@ def _translate(
     # type when the peer hangs up partway through one, and only the
     # message tells them apart — so both are NETWORK.
     except httpx2.TransportError as exc:
+        if _certificate_rejected(exc):
+            raise ScraperConfigError(
+                f"certificate verification failed for {url}: {exc} "
+                "(trust it with the request's verify=, the transport's "
+                "ssl_context or the scraper's get_ssl_context())"
+            ) from exc
         raise TransientException(
             f"{type(exc).__name__} from {url}: {exc}",
             url=url,
             kind=TransientKind.NETWORK,
         ) from exc
+
+
+def _certificate_rejected(exc: BaseException) -> bool:
+    """Whether ``exc`` was caused by a certificate that failed verification.
+
+    httpx2 raises a ``ConnectError`` whose ``__cause__`` chain (through
+    httpcore2's) ends at the ``ssl.SSLCertVerificationError``. Every other
+    TLS failure (a reset or EOF mid-handshake) is the network's.
+
+    Args:
+        exc: The httpx2 failure.
+
+    Returns:
+        Whether an ``ssl.SSLCertVerificationError`` is on its cause or
+        context chain.
+    """
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    while pending:
+        cur = pending.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return True
+        pending.extend(
+            link for link in (cur.__cause__, cur.__context__) if link
+        )
+    return False
 
 
 # httpcore2's SOCKS5 reply phrases for a proxy that is reachable and
