@@ -450,9 +450,11 @@ async def fill_repeated_field(
     A name's positions are the controls ``Form.submit`` counts for it: its
     enabled ``name=`` controls in document order, less the buttons, which
     send nothing unless one is ``submitter``. A ``<select multiple>`` selects
-    all matching options at once; a checkbox group is set to exactly
-    ``values``. The fallback assigns each value positionally: a lone
-    text/hidden input or ``<select>``, and repeated ones. Values are
+    all matching options at once; a name carried only by radios/checkboxes
+    is set to exactly ``values``. The fallback assigns each value
+    positionally: a lone text/hidden input or ``<select>``, repeated ones,
+    and a name mixing boxes with other controls, where only a checked box
+    holds a position (an unchecked one submits nothing). Values are
     assigned through ``.value``, never ``fill``: ``fill`` throws on a submit
     control (a typeless ``<button>``) and waits out its timeout on a
     read-only or invisible input, all of which submit their ``.value`` all
@@ -480,9 +482,10 @@ async def fill_repeated_field(
     if first_kind == "select-multiple":
         await select_values(first, str_values, timeout_ms=timeout_ms)
         return
-    if first_kind == "box":
+    if all(kind in ("checked", "unchecked") for _, kind in controls):
         await set_checked_group(form, name, str_values)
         return
+    controls = [(el, kind) for el, kind in controls if kind != "unchecked"]
 
     # Positional. The ``multiple`` check above is what sends a plain
     # ``<select>`` here: handing the whole list to ``select_option`` raises a
@@ -526,7 +529,7 @@ _POSITION_KIND = """(el, submitter) => {
         return null;
     }
     if (el.type === "radio" || el.type === "checkbox") {
-        return "box";
+        return el.checked ? "checked" : "unchecked";
     }
     if (tag === "select") {
         return el.multiple ? "select-multiple" : "select";
@@ -618,8 +621,13 @@ _SET_CHECKED_GROUP = """(form, args) => {
             && (el.type === "radio" || el.type === "checkbox")
             && !el.hasAttribute("disabled")
     );
+    const wanted = [...args.values];
     for (const el of boxes) {
-        el.checked = args.values.includes(el.value);
+        const i = wanted.indexOf(el.value);
+        el.checked = i >= 0;
+        if (i >= 0) {
+            wanted.splice(i, 1);
+        }
     }
     const unsent = [...args.values];
     for (const el of boxes) {
@@ -637,11 +645,13 @@ async def set_checked_group(
 ) -> None:
     """Check exactly the ``name=`` radios/checkboxes whose value is in *values*.
 
-    ``field_data`` is what the HTTP transport posts, so a rendered box the
-    override left out is unchecked, and a value no enabled box submits (no
-    box carries it, or a radio group was given two) goes as a hidden input,
-    as a name with no rendered control does. Matching is on the DOM
-    ``value``, so a box with no ``value`` attribute matches ``"on"``.
+    Each value checks one box, so a value given once checks one of two
+    boxes carrying it. ``field_data`` is what the HTTP transport posts, so a
+    rendered box the override left out is unchecked, and a value no enabled
+    box submits (no box carries it, or a radio group was given two) goes as
+    a hidden input, as a name with no rendered control does. Matching is on
+    the DOM ``value``, so a box with no ``value`` attribute matches
+    ``"on"``.
     """
     unsent: list[str] = await form.evaluate(
         _SET_CHECKED_GROUP, {"name": name, "values": values}

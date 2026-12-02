@@ -424,6 +424,60 @@ class TestSubmitsWhatHttpPosts:
 
         assert browser == http == expected
 
+    @pytest.mark.parametrize(
+        ("controls", "data", "expected"),
+        [
+            (
+                "<input type='checkbox' name='x' value='yes' checked>"
+                "<input type='checkbox' name='x' value='yes' checked>",
+                {"x": "yes"},
+                "x=yes",
+            ),
+            (
+                "<input type='checkbox' name='x' value='yes' checked>"
+                "<input type='hidden' name='x' value='no'>",
+                {"x": "yes"},
+                "x=yes",
+            ),
+            (
+                "<input type='hidden' name='x' value='no'>"
+                "<input type='checkbox' name='x' value='yes' checked>"
+                "<input type='checkbox' name='x' value='maybe'>",
+                {"x": ["a", "b", "c"]},
+                "x=a&x=b&x=c",
+            ),
+            (
+                "<input type='radio' name='r' value='a' checked>"
+                "<input type='radio' name='r' value='b'>",
+                {"r": "b"},
+                "r=b",
+            ),
+        ],
+        ids=["duplicate values", "box then hidden", "hidden first", "radio"],
+    )
+    async def test_an_override_on_a_checkbox_name(
+        self,
+        page: Page,
+        controls: str,
+        data: Mapping[str | Selector, str | list[str | None]],
+        expected: str,
+    ) -> None:
+        """Each value checks one box, and a name's other controls count.
+
+        Two boxes carrying the value one override names must not both go,
+        and a same-named control that is not a box holds a position like
+        any other: left alone, it posted a repeat the HTTP transport does
+        not.
+        """
+        http, browser = await self._bodies(
+            page,
+            "<form method='post' action='/target'>"
+            f"{controls}<button>Go</button></form>",
+            data,
+        )
+
+        assert browser == http == expected
+
 
 #: Each forwarded call: method name, positional and keyword arguments.
 _Calls = list[tuple[str, tuple[Any, ...], dict[str, Any]]]
