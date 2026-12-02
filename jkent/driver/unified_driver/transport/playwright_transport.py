@@ -1496,10 +1496,28 @@ class PlaywrightTransport(Transport[WorkerPage]):
                 return result, observed.get(result.url)
 
             # The page navigated instead of downloading — an inline render.
-            # Let the file's response settle, then take its bytes.
+            # Let the file's response settle, then take its bytes. Reading
+            # them gets the request's timeout, as ``download.path()`` does:
+            # ``Response.body()`` waits for the whole body with no deadline
+            # of its own, so a stalled file would hold the worker.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout_s
             with contextlib.suppress(PlaywrightTimeoutError):
                 await page.wait_for_load_state("load", **wait_kwargs)
-            inline = await self._stage_inline_stream(captured)
+            try:
+                inline = await self._stage_inline_stream(
+                    captured, timeout_s=max(deadline - loop.time(), 0.0)
+                )
+            except TimeoutError as exc:
+                # The browser keeps loading the file after we stop waiting.
+                # Best-effort: the timeout is the error worth reporting.
+                with contextlib.suppress(Exception):
+                    await page.evaluate("window.stop()")
+                raise TransientException(
+                    f"Inline archive body exceeded timeout of {timeout_s}s",
+                    url=page.url,
+                    kind=TransientKind.ARCHIVE,
+                ) from exc
             if inline is not None:
                 return inline
 
@@ -1533,7 +1551,7 @@ class PlaywrightTransport(Transport[WorkerPage]):
 
     @staticmethod
     async def _stage_inline_stream(
-        captured: list[PlaywrightResponse],
+        captured: list[PlaywrightResponse], *, timeout_s: float
     ) -> FileArchiveStream | None:
         """Stage an inline-rendered archive from a captured response.
 
@@ -1544,20 +1562,25 @@ class PlaywrightTransport(Transport[WorkerPage]):
 
         Args:
             captured: The file-ish responses observed, in order.
+            timeout_s: Deadline for reading the bodies, all of them together.
 
         Returns:
             The staged stream, or ``None`` when no captured response yields
             bytes.
-        """
-        for resp in reversed(captured):
-            try:
-                body = await resp.body()
-            except PlaywrightError:
-                continue
-            if body:
-                break
-        else:
-            return None
+
+        Raises:
+            TimeoutError: If the body reads outlast ``timeout_s``.
+        """  # noqa: DOC502 -- raised by asyncio.timeout
+        async with asyncio.timeout(timeout_s):
+            for resp in reversed(captured):
+                try:
+                    body = await resp.body()
+                except PlaywrightError:
+                    continue
+                if body:
+                    break
+            else:
+                return None
 
         def _write_temp() -> str:
             fd, path = tempfile.mkstemp(prefix="jkent-inline-archive-")
