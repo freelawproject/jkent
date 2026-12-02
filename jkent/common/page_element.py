@@ -229,10 +229,11 @@ def _merge_overrides(
     An overridden name's values take its controls' document positions in
     turn (see :func:`_merge_override` for what the values are): a control
     past the last value submits nothing, and values past the last control
-    follow it. A scalar or resolver is one value; an override with no values
-    at all stays as an empty list at the name's first position, so the
-    browser transport still clears the name's rendered controls. A name no
-    control carries is appended after the rendered fields.
+    go after the rendered fields, where the browser transport appends them
+    as hidden inputs. A scalar or resolver is one value; an override with no
+    values at all stays as an empty list at the name's first position, so
+    the browser transport still clears the name's rendered controls. A name
+    no control carries is appended after those surplus values.
 
     Args:
         defaults: The rendered ``(name, value)`` pairs, in document order.
@@ -258,6 +259,9 @@ def _merge_overrides(
 
     out: FieldData = []
     seen: dict[str, int] = {}
+    # By the name's first position: the order the browser transport visits
+    # names in, and so appends their hidden inputs in.
+    surplus: FieldData = []
     for name, value in defaults:
         if name not in replacements:
             out.append((name, value))
@@ -268,10 +272,10 @@ def _merge_overrides(
         if position == 0:
             # An override with no values still marks the name here.
             out.extend(placed(name, values[:1]))
+            surplus.extend((name, v) for v in values[len(rendered[name]) :])
         elif position < len(values):
             out.append((name, values[position]))
-        if seen[name] == len(rendered[name]):
-            out.extend((name, surplus) for surplus in values[position + 1 :])
+    out.extend(surplus)
     for name, values in replacements.items():
         if name not in rendered:
             out.extend(placed(name, values))
