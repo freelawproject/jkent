@@ -184,8 +184,8 @@ async def prepare_form_submit(
 
     Shared by the navigation path and the archive-download path, which
     differ only in what they wait for after submitting. The form's
-    ``target`` is stripped first: a new-tab submit leaks a tab and hangs
-    the navigation wait on Chromium.
+    ``target`` and the submitter's ``formtarget`` are stripped first: a
+    new-tab submit leaks a tab and hangs the navigation wait on Chromium.
 
     Branch priority is load-bearing: an explicit ``submit_selector`` wins
     over ``__EVENTTARGET``, and ``__EVENTTARGET`` counts only when it is
@@ -266,6 +266,8 @@ async def prepare_form_submit(
                 url=request_url,
                 kind=TransientKind.INTERACTION,
             )
+        # The submitter's own target wins over the form's.
+        await submitter.evaluate("el => el.removeAttribute('formtarget')")
 
         async def submit() -> None:
             await submitter.evaluate(_SUBMIT_WITH)

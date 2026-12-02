@@ -352,6 +352,22 @@ class TestSubmitsWhatHttpPosts:
 
         assert browser == http == expected
 
+    async def test_a_submitter_formtarget_does_not_open_a_new_tab(
+        self, page: Page
+    ) -> None:
+        """``requestSubmit(btn)`` takes the button's ``formtarget`` over the
+        form's ``target``: a new tab the navigation wait never sees."""
+        http, browser = await self._bodies(
+            page,
+            "<form method='post' action='/target' target='_blank'>"
+            "<input name='q' value='a'>"
+            "<button name='go' value='1' formtarget='_blank'>Go</button>"
+            "</form>",
+        )
+
+        assert browser == http == "q=a&go=1"
+        assert len(page.context.pages) == 1
+
 
 #: Each forwarded call: method name, positional and keyword arguments.
 _Calls = list[tuple[str, tuple[Any, ...], dict[str, Any]]]
