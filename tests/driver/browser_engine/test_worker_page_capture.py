@@ -14,10 +14,13 @@ Playwright does — so no browser is needed.
 - A body is compressed off the event loop.
 - Nothing a request started while capture was paused leads to is
   recorded, however late it answers.
+- A response that arrives while captures are being drained has its body
+  read before the drain returns.
 """
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -57,7 +60,10 @@ class _Response:
     headers: dict[str, str] = field(default_factory=dict)
     from_service_worker: bool = False
 
+    delay_s: float = 0.0
+
     async def body(self) -> bytes:
+        await asyncio.sleep(self.delay_s)
         return self.payload
 
 
@@ -174,3 +180,25 @@ async def test_a_request_started_while_paused_stays_unrecorded() -> None:
     await worker_page.drain_captures()
 
     assert [c.url for c in worker_page.incidental_requests] == [own.url]
+
+
+async def test_a_response_arriving_during_the_drain_is_drained_too() -> None:
+    worker_page, page = _worker_page()
+    early = _Request("https://api.example/a")
+    page.listeners["request"](early)
+    page.listeners["response"](_Response(early, b"a", delay_s=0.05))
+    late = _Request("https://api.example/b")
+
+    async def answer_late() -> None:
+        await asyncio.sleep(0.01)
+        page.listeners["request"](late)
+        page.listeners["response"](_Response(late, b"b", delay_s=0.1))
+
+    answering = asyncio.ensure_future(answer_late())
+    await worker_page.drain_captures()
+    await answering
+
+    sizes = {
+        c.url: c.content_size_original for c in worker_page.incidental_requests
+    }
+    assert sizes == {early.url: 1, late.url: 1}

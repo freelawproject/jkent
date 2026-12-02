@@ -243,17 +243,24 @@ class WorkerPage(WorkerHandle):
 
         Makes incidental capture deterministic: after this returns, every
         response event seen so far has finished writing its body into the
-        incidental row (or been abandoned on timeout). Stragglers still
-        pending after ``timeout`` are cancelled rather than blocking forever.
+        incidental row (or been abandoned on timeout). The page stays live
+        while this waits, so a response that arrives mid-drain is waited on
+        too, under the same overall ``timeout``. Stragglers still pending
+        after it are cancelled rather than blocking forever.
         """
-        pending = [t for t in self._pending_captures if not t.done()]
-        if not pending:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while pending := [t for t in self._pending_captures if not t.done()]:
+            _, still_pending = await asyncio.wait(
+                pending, timeout=max(0.0, deadline - loop.time())
+            )
+            if not still_pending:
+                continue
+            for task in still_pending:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
             return
-        _, still_pending = await asyncio.wait(pending, timeout=timeout)
-        for task in still_pending:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
 
     def clear_request_state(self) -> None:
         """Reset per-request state between navigations."""
