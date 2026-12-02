@@ -160,7 +160,9 @@ class FormField:
     """Represents a single form field.
 
     Attributes:
-        name: The field's name attribute.
+        name: The field's name attribute. Empty only for a submit/image
+            control, which is kept so that an unnamed first submit control
+            is still the form's default submitter.
         field_type: Type of field (input, select, textarea, etc).
         value: Current/default value.
         options: For select elements, list of option values.
@@ -279,9 +281,11 @@ def _merge_overrides(
 def _submitter_pairs(field: FormField) -> list[tuple[str, str]]:
     """What the activated submit control itself submits.
 
-    An image button sends where it was clicked, ``name.x``/``name.y``, and
-    never its ``name=value``. There is no click here, so the point is
-    ``0``/``0``, which is also what a browser's ``requestSubmit`` sends.
+    An image button sends where it was clicked, ``name.x``/``name.y`` (bare
+    ``x``/``y`` when it is unnamed), and never its ``name=value``. There is
+    no click here, so the point is ``0``/``0``, which is also what a
+    browser's ``requestSubmit`` sends. Any other unnamed control sends
+    nothing.
 
     Args:
         field: The activated submit or image control.
@@ -290,7 +294,10 @@ def _submitter_pairs(field: FormField) -> list[tuple[str, str]]:
         Its pairs, in the order a browser sends them.
     """
     if field.field_type == "image":
-        return [(f"{field.name}.x", "0"), (f"{field.name}.y", "0")]
+        prefix = f"{field.name}." if field.name else ""
+        return [(f"{prefix}x", "0"), (f"{prefix}y", "0")]
+    if not field.name:
+        return []
     return [(field.name, field.value or "")]
 
 
@@ -953,10 +960,13 @@ class PageElement:
         # and is not disabled (`not(@disabled)` — disabled controls are barred
         # from submission and must not be filled on the Playwright replay path).
         # Encoding both predicates per tag means the union yields only the
-        # controls a browser would send, so the loop never re-tests them.
+        # controls a browser would send, so the loop never re-tests them. The
+        # one exception is an unnamed input/button: it sends nothing, but as a
+        # submit control it can still be the form's default submitter, so it
+        # is kept for the loop to sort out.
         control_elements = form_elem.checked_xpath(
-            ".//input[@name != ''][not(@disabled)] | "
-            ".//button[@name != ''][not(@disabled)] | "
+            ".//input[not(@disabled)] | "
+            ".//button[not(@disabled)] | "
             ".//select[@name != ''][not(@disabled)] | "
             ".//textarea[@name != ''][not(@disabled)]",
             "form controls",
@@ -982,12 +992,11 @@ class PageElement:
     def _collect_input_or_button(
         self, elem: PageElement, fields: list[FormField]
     ) -> None:
-        """Append the field for one ``<input>``/``<button>`` if it submits."""
-        name = elem.get_attribute("name")
-        assert name, (
-            "find_form's union XPath restricts controls to [@name != '']"
-        )
+        """Append the field for one ``<input>``/``<button>`` if it submits.
 
+        An unnamed one is kept only if it is a submit/image control.
+        """
+        name = elem.get_attribute("name") or ""
         value = elem.get_attribute("value")
         element_id = elem.get_attribute("id")
 
@@ -1011,6 +1020,8 @@ class PageElement:
 
         # Per HTML spec, reset and push buttons never submit.
         if field_type in ("reset", "button"):
+            return
+        if not name and field_type not in ("submit", "image"):
             return
 
         # Per HTML spec, unchecked radios/checkboxes contribute nothing to
