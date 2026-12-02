@@ -1,6 +1,9 @@
 # Linux + Xvfb + xdotool: the environment where CloudflareHandler's OS-level
 # click can clear an interstitial. See Dockerfile.
 #
+# The image's only browser is camoufox: scrapers that need Playwright's stock
+# Chromium or Firefox do not run in it.
+#
 #   docker compose -f docker/compose.yaml build
 #   docker compose -f docker/compose.yaml run --rm jkent            # shell
 #   docker compose -f docker/compose.yaml run --rm jkent \

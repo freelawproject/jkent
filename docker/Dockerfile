@@ -7,6 +7,12 @@
 # installed editable at container start (see entrypoint.sh), so your working
 # tree is what runs, and rebuilds are not needed to test a code change.
 #
+# Camoufox is the only browser in the image. Playwright's stock Chromium and
+# Firefox are not installed, so a scraper whose requirements resolve to the
+# plain Playwright engine (JS_EVAL, FF_ALIKE, CHROME_ALIKE or STRICTLY_SERIAL
+# without a camoufox handler) fails at launch with "Executable doesn't exist".
+# Scrapers that need no browser run here as they do anywhere.
+#
 # Build:  docker compose -f docker/compose.yaml build
 # Shell:  docker compose -f docker/compose.yaml run --rm jkent
 
