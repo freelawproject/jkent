@@ -64,7 +64,8 @@ class WorkerPool:
         """Build an empty pool; :meth:`start` spawns the workers.
 
         Args:
-            size: Workers to spawn in total.
+            size: Workers to spawn in total, counting any spawned before
+                :meth:`start`.
             ramp_interval: Seconds between spawns after the first; 0 spawns the
                 whole pool inline.
             stop_event: The run's shutdown signal; a ramp in progress stops
@@ -158,11 +159,13 @@ class WorkerPool:
     def start(self) -> None:
         """Bring the pool up, all at once or on a ramp.
 
-        With ``ramp_interval`` at 0 the whole pool is spawned inline. With a
-        ramp, worker 0 still starts synchronously — so the run is never
-        momentarily worker-less — and the remainder are spawned by
-        :meth:`_ramp` in the background, which :meth:`drain` watches
-        alongside the workers themselves.
+        Workers already running — spawned before the pool was started —
+        count toward ``size``, so the pool is filled up to it rather than
+        added on top of them. With ``ramp_interval`` at 0 the rest are
+        spawned inline. With a ramp, the first of them still starts
+        synchronously — so the run is never momentarily worker-less — and
+        the remainder are spawned by :meth:`_ramp` in the background, which
+        :meth:`drain` watches alongside the workers themselves.
 
         Raises:
             RuntimeError: on a second call. It would double the pool and, on
@@ -173,15 +176,18 @@ class WorkerPool:
         if self._started:
             raise RuntimeError("WorkerPool.start(): already started")
         self._started = True
+        missing = max(0, self.size - self.active_count)
         if self.ramp_interval <= 0:
-            for _ in range(self.size):
+            for _ in range(missing):
                 self.spawn()
             return
+        if missing == 0:
+            return
         self.spawn()
-        if self.size > 1:
-            self._ramp_task = asyncio.create_task(self._ramp())
+        if missing > 1:
+            self._ramp_task = asyncio.create_task(self._ramp(missing - 1))
 
-    async def _ramp(self) -> None:
+    async def _ramp(self, count: int) -> None:
         """Add one worker per ``ramp_interval`` until the pool is full.
 
         Two early exits, both mandatory:
@@ -199,8 +205,11 @@ class WorkerPool:
         ``in_flight_count`` above zero, and a worker that finds the queue
         momentarily empty sleeps and re-checks rather than retiring, so a late
         arrival is never the difference between drained and not.
+
+        Args:
+            count: Workers still to add.
         """
-        for _ in range(self.size - 1):
+        for _ in range(count):
             stopped = await self._sleep(self._stop_event, self.ramp_interval)
             if stopped or not self._tasks:
                 return

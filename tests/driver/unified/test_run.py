@@ -584,6 +584,44 @@ async def test_spawn_worker_refuses_a_second_strictly_serial_worker(
         await run.aclose()
 
 
+async def test_run_counts_a_worker_spawned_before_it(tmp_path: Path) -> None:
+    """A worker a host spawns before ``run`` is the STRICTLY_SERIAL run's
+    one worker: ``run`` adds none beside it."""
+
+    class _SerialScraper(TrivialScraper):
+        driver_requirements = [DriverRequirement.STRICTLY_SERIAL]
+
+    running = 0
+    peak = 0
+
+    class _Worker:
+        async def run(self) -> None:
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            await asyncio.sleep(0.05)
+            running -= 1
+
+    class _StubWorkerRun(ScrapeRun):
+        @override
+        def _make_worker(self, worker_id: int) -> Any:
+            return _Worker()
+
+    run = _StubWorkerRun(
+        _SerialScraper(),
+        tmp_path / "run.db",
+        transport=SpyTransport(),
+        config=RunConfig(num_workers=4, rate_limited=False),
+    )
+    await run.open()
+    try:
+        run.spawn_worker()
+        await run.run()
+        assert peak == 1
+    finally:
+        await run.aclose()
+
+
 async def test_status_transitions_unstarted_to_done(tmp_path: Path) -> None:
     transport = SpyTransport()
     run = _make_run(tmp_path / "run.db", transport=transport)
