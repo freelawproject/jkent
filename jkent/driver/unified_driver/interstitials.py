@@ -151,17 +151,40 @@ class LocalStenoTranscriber(AudioTranscriber):
 
         Returns:
             The server's plain-text transcription.
+
+        Raises:
+            InterstitialUnresolved: The server could not be reached, timed
+                out, or answered 429 or 5xx. Retryable.
+            HTTPStatusError: The server answered any other 4xx: a
+                misconfiguration that no retry fixes. A malformed
+                ``server_url`` likewise propagates httpx2's own error.
         """
-        async with httpx2.AsyncClient(timeout=self._timeout) as client:
-            response = await client.post(
-                f"{self._server_url}/transcribe",
-                params={"format": "text"},
-                files={
-                    "file": ("audio.mp3", audio_data, "audio/mpeg"),
-                },
-            )
-            response.raise_for_status()
-            return response.text.strip()
+        try:
+            async with httpx2.AsyncClient(timeout=self._timeout) as client:
+                response = await client.post(
+                    f"{self._server_url}/transcribe",
+                    params={"format": "text"},
+                    files={
+                        "file": ("audio.mp3", audio_data, "audio/mpeg"),
+                    },
+                )
+                response.raise_for_status()
+                return response.text.strip()
+        except (
+            httpx2.TimeoutException,
+            httpx2.NetworkError,
+            httpx2.RemoteProtocolError,
+        ) as exc:
+            raise InterstitialUnresolved(
+                f"steno server at {self._server_url} unavailable: {exc!r}"
+            ) from exc
+        except httpx2.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status == 429 or status >= 500:
+                raise InterstitialUnresolved(
+                    f"steno server at {self._server_url} answered {status}"
+                ) from exc
+            raise
 
 
 class _FlowWatch:

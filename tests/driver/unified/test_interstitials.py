@@ -24,6 +24,7 @@ from playwright.async_api import (
 from playwright.async_api import async_playwright
 from playwright.sync_api import sync_playwright
 
+from jkent.common.exceptions import InterstitialUnresolved
 from jkent.driver import xvfb
 from jkent.driver.unified_driver.interstitials import (
     CloudflareHandler,
@@ -1298,10 +1299,35 @@ class TestLocalStenoTranscriber:
             }
         ]
 
-    async def test_error_status_raises(self) -> None:
-        server = await self._serve(503, "busy", [])
+    @pytest.mark.parametrize("status", [429, 500, 503])
+    async def test_server_trouble_is_retryable(self, status: int) -> None:
+        """A busy or broken steno server is worth another attempt later."""
+        server = await self._serve(status, "busy", [])
+        try:
+            with pytest.raises(InterstitialUnresolved) as info:
+                await LocalStenoTranscriber(server.base_url).transcribe(b"x")
+        finally:
+            await server.aclose()
+        assert isinstance(info.value.__cause__, httpx2.HTTPStatusError)
+
+    async def test_unreachable_server_is_retryable(self) -> None:
+        server = await self._serve(200, "", [])
+        url = server.base_url
+        await server.aclose()  # nothing listens there any more
+        with pytest.raises(InterstitialUnresolved) as info:
+            await LocalStenoTranscriber(url).transcribe(b"x")
+        assert isinstance(info.value.__cause__, httpx2.ConnectError)
+
+    @pytest.mark.parametrize("status", [400, 404, 422])
+    async def test_client_error_propagates(self, status: int) -> None:
+        """A 4xx is a misconfiguration; retrying it cannot help."""
+        server = await self._serve(status, "bad", [])
         try:
             with pytest.raises(httpx2.HTTPStatusError):
                 await LocalStenoTranscriber(server.base_url).transcribe(b"x")
         finally:
             await server.aclose()
+
+    async def test_bad_url_propagates(self) -> None:
+        with pytest.raises(httpx2.UnsupportedProtocol):
+            await LocalStenoTranscriber("steno.local:8000").transcribe(b"x")
