@@ -519,6 +519,14 @@ class ScrapeRun:
         for good. Such a run, or one whose :meth:`run` has not finished,
         hands back the cursors it was seeded with, unchanged.
 
+        A failed probe does not hold a cursor back. A probe that fails for
+        good — its retries exhausted, or its step raising — is stored as an
+        error, and without an error budget it leaves the run COMPLETED, so
+        the cursor still advances past it: speculation carries on past a
+        failed id as it does past a miss. The run is reported as having
+        errors instead, and the failed entries are backfilled by re-running
+        just those.
+
         Returns:
             Each ``[key]``-seeded template, advanced past its highest
             success if the run completed, keyed by the cursor key; empty
