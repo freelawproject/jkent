@@ -152,10 +152,15 @@ _SUBMIT_WITH = """(btn) => {
 
 #: The form's first submit control, as ``Form.submit`` picks one when no
 #: ``submit_selector`` is given: a ``<button>`` with no ``type`` is a submit
-#: button, and an ``<input type=image>`` submits too.
+#: button, and an ``<input type=image>`` submits too. A ``disabled``
+#: attribute rules a control out, as it does in ``find_form``; ``:disabled``
+#: would also rule out a control in a disabled ``<fieldset>``, which
+#: ``find_form`` keeps.
 _DEFAULT_SUBMITTER = (
-    "button:not([type]), button[type=submit], "
-    "input[type=submit], input[type=image]"
+    "button:not([type]):not([disabled]), "
+    "button[type=submit]:not([disabled]), "
+    "input[type=submit]:not([disabled]), "
+    "input[type=image]:not([disabled])"
 )
 
 
