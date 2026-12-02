@@ -231,16 +231,20 @@ async def prepare_form_submit(
     by_button = bool(via.submit_selector) or not event_target
     selector = via.submit_selector or _DEFAULT_SUBMITTER
     field_data = via.field_data
+    submitter: ElementHandle | None = None
     if by_button:
-        # An image submitter sends its own click point. Looked up before the
-        # fill, which may synthesize the submitter the selector then finds.
-        rendered = await form.query_selector(selector)
-        if rendered is not None:
+        # Looked up before the fill, which needs it: the submitter sends its
+        # own pair, so it holds a position among its name's values. An
+        # image submitter sends its own click point.
+        submitter = await form.query_selector(selector)
+        if submitter is not None:
             field_data = _without_click_point(
-                field_data, await rendered.evaluate(_IMAGE_NAME)
+                field_data, await submitter.evaluate(_IMAGE_NAME)
             )
     try:
-        await fill_form_fields(form, field_data, timeout_ms=timeout_ms)
+        await fill_form_fields(
+            form, field_data, submitter=submitter, timeout_ms=timeout_ms
+        )
     except PlaywrightTimeoutError as exc:
         # A control that never became fillable, not a navigation that never
         # arrived: label it here, before the caller's navigation handler.
@@ -251,7 +255,9 @@ async def prepare_form_submit(
         ) from exc
     await form.evaluate("el => el.removeAttribute('target')")
     if by_button:
-        submitter = await form.query_selector(selector)
+        if submitter is None:
+            # The fill may have synthesized the control the selector names.
+            submitter = await form.query_selector(selector)
         if submitter is None and not via.submit_selector:
             # No submit control at all: the HTTP transport posts the fields
             # alone, as a submit with no submitter does.
@@ -268,9 +274,10 @@ async def prepare_form_submit(
             )
         # The submitter's own target wins over the form's.
         await submitter.evaluate("el => el.removeAttribute('formtarget')")
+        button = submitter
 
         async def submit() -> None:
-            await submitter.evaluate(_SUBMIT_WITH)
+            await button.evaluate(_SUBMIT_WITH)
 
         return submit
 
@@ -361,6 +368,7 @@ async def fill_form_fields(
     form: ElementHandle,
     field_data: FieldData,
     *,
+    submitter: ElementHandle | None = None,
     timeout_ms: float | None = None,
 ) -> None:
     """Populate form fields by name, each through :func:`fill_repeated_field`.
@@ -376,6 +384,7 @@ async def fill_form_fields(
     Args:
         form: The form element whose fields are populated.
         field_data: The ``(name, value)`` pairs the HTTP transport posts.
+        submitter: The control the form will be submitted with, if any.
         timeout_ms: Bound for each ``select_option``; ``None`` leaves
             Playwright's default in place.
 
@@ -398,22 +407,32 @@ async def fill_form_fields(
     # already equals its values is left alone: touching it would only cost
     # round trips and resend the value. Anything else — a changed name, or
     # one the form submits nothing for (no control, disabled, unchecked, a
-    # submit control, which submits only as the submitter) — is filled.
+    # submit control other than the submitter) — is filled.
     rendered: dict[str, list[str | None]] = {}
-    for name, value in await form.evaluate(_SUBMISSION):
+    for name, value in await form.evaluate(_SUBMISSION, submitter):
         rendered.setdefault(name, []).append(value)
     for name, values in by_name.items():
         if rendered.get(name) == [str(v) for v in values]:
             continue
-        await fill_repeated_field(form, name, values, timeout_ms=timeout_ms)
+        await fill_repeated_field(
+            form, name, values, submitter=submitter, timeout_ms=timeout_ms
+        )
 
 
 #: The form's submission as it stands, ``[name, value]`` in document order.
-#: ``FormData`` without a submitter is exactly what the browser submits for
-#: every control but the submitter. A file entry reads as ``null``, so its
-#: name never matches.
-_SUBMISSION = """(form) => Array.from(
-    new FormData(form),
+#: ``FormData`` is exactly what the browser submits, the submitter's own
+#: pair included when it is one of the form's submit buttons (``FormData``
+#: refuses anything else). A file entry reads as ``null``, so its name
+#: never matches.
+_SUBMISSION = """(form, submitter) => Array.from(
+    new FormData(
+        form,
+        submitter
+            && submitter.form === form
+            && (submitter.type === "submit" || submitter.type === "image")
+            ? submitter
+            : null
+    ),
     ([name, value]) => [name, typeof value === "string" ? value : null]
 )"""
 
@@ -423,26 +442,33 @@ async def fill_repeated_field(
     name: str,
     values: Sequence[str],
     *,
+    submitter: ElementHandle | None = None,
     timeout_ms: float | None = None,
 ) -> None:
     """Replay a field's values (one, or a repeated key).
 
-    A ``<select multiple>`` selects all matching options at once; a checkbox
-    group is set to exactly ``values``. The fallback assigns each value
-    positionally to the matching ``name=`` elements in document order: a
-    lone text/hidden input or ``<select>``, and repeated ones. Values are
+    A name's positions are the controls ``Form.submit`` counts for it: its
+    enabled ``name=`` controls in document order, less the buttons, which
+    send nothing unless one is ``submitter``. A ``<select multiple>`` selects
+    all matching options at once; a checkbox group is set to exactly
+    ``values``. The fallback assigns each value positionally: a lone
+    text/hidden input or ``<select>``, and repeated ones. Values are
     assigned through ``.value``, never ``fill``: ``fill`` throws on a submit
-    control (``<input type=image>``, a typeless ``<button>``) and waits out
-    its timeout on a read-only or invisible input, all of which submit their
-    ``.value`` all the same. Surplus values — more than the form
-    renders controls for — go as hidden inputs, as a name with no rendered
-    control does, and surplus *controls* — more than the values reach — are
-    disabled: ``field_data`` is what the HTTP transport posts, and it posts
-    exactly these repeats, no more and no fewer.
+    control (a typeless ``<button>``) and waits out its timeout on a
+    read-only or invisible input, all of which submit their ``.value`` all
+    the same. Surplus values — more than the form renders controls for — go
+    as hidden inputs, as a name with no rendered control does, and surplus
+    *controls* — more than the values reach — are withheld: ``field_data``
+    is what the HTTP transport posts, and it posts exactly these repeats, no
+    more and no fewer.
     """
     str_values = [str(v) for v in values]
-    field = await form.query_selector(_enabled(name))
-    if field is None:
+    controls: list[tuple[ElementHandle, str]] = []
+    for element in await form.query_selector_all(_enabled(name)):
+        kind = await element.evaluate(_POSITION_KIND, submitter)
+        if kind is not None:
+            controls.append((element, kind))
+    if not controls:
         # No rendered control for this name. ViaFormSubmit can carry
         # fields the form never showed (the merged overrides a scraper
         # passed to ``Form.submit``); inject a hidden input per value so
@@ -450,15 +476,11 @@ async def fill_repeated_field(
         for str_value in str_values:
             await append_hidden_input(form, name, str_value)
         return
-    tag = await field.evaluate("el => el.tagName.toLowerCase()")
-    # The DOM property, not the attribute: HTML types are case-insensitive
-    # (``type="Checkbox"``), and the property is already normalized.
-    input_type = await field.evaluate("el => el.type")
-
-    if tag == "select" and await field.evaluate("el => el.multiple"):
-        await select_values(field, str_values, timeout_ms=timeout_ms)
+    first, first_kind = controls[0]
+    if first_kind == "select-multiple":
+        await select_values(first, str_values, timeout_ms=timeout_ms)
         return
-    if input_type in ("radio", "checkbox"):
+    if first_kind == "box":
         await set_checked_group(form, name, str_values)
         return
 
@@ -467,26 +489,61 @@ async def fill_repeated_field(
     # bare PlaywrightError ("Cannot select several options in a non-multiple
     # select"), which ``execute_via_navigation`` does not map to a transient,
     # so the request would fail permanently with its retry budget untouched.
-    elements = await form.query_selector_all(_enabled(name))
-    for element, str_value in zip(elements, str_values):
-        tag = await element.evaluate("el => el.tagName.toLowerCase()")
-        if tag == "select":
+    for (element, kind), str_value in zip(controls, str_values):
+        if kind == "select":
             await select_values(element, [str_value], timeout_ms=timeout_ms)
         else:
             await element.evaluate("(el, val) => el.value = val", str_value)
-    for str_value in str_values[len(elements) :]:
+    for str_value in str_values[len(controls) :]:
         await append_hidden_input(form, name, str_value)
     # Controls the override did not reach. ``field_data`` is the whole
     # submission for this name — ``Form.submit`` replaced the rendered
     # defaults with the override, so a shorter list means fewer repeats, not
     # "fill a prefix" (a ``None`` entry is how a caller keeps one position's
     # default). Leaving them be would post a repeat the HTTP transport does
-    # not, and blanking them would post an empty one; a disabled control is
-    # the only one a browser omits. A submit control is spared: it submits
-    # only as the submitter, and disabling the submitter (a same-named
-    # button after the one a scalar reached) would drop its name/value.
-    for element in elements[len(str_values) :]:
-        await element.evaluate(_DISABLE_UNLESS_SUBMIT)
+    # not, and blanking them would post an empty one.
+    for element, _ in controls[len(str_values) :]:
+        await element.evaluate(_WITHHOLD, submitter)
+
+
+#: How a ``name=`` element takes a position among its name's values, or
+#: ``null`` when it takes none: it is not a form control, or it is a button
+#: other than the submitter (a button submits only as the submitter). An
+#: image button never submits its ``name=value``, only its click point.
+#: The DOM ``type``, not the attribute: HTML types are case-insensitive
+#: (``type="Checkbox"``), and the property is already normalized.
+_POSITION_KIND = """(el, submitter) => {
+    const tag = el.tagName.toLowerCase();
+    if (!["input", "select", "textarea", "button"].includes(tag)) {
+        return null;
+    }
+    if (el.type === "image") {
+        return null;
+    }
+    const button = tag === "button"
+        || ["submit", "reset", "button"].includes(el.type);
+    if (button && el !== submitter) {
+        return null;
+    }
+    if (el.type === "radio" || el.type === "checkbox") {
+        return "box";
+    }
+    if (tag === "select") {
+        return el.multiple ? "select-multiple" : "select";
+    }
+    return "value";
+}"""
+
+#: Keep a control's pair out of the submission. A disabled control is the
+#: only one a browser omits; the submitter loses its name instead, which
+#: leaves it submitting the form but sending no pair.
+_WITHHOLD = """(el, submitter) => {
+    if (el === submitter) {
+        el.removeAttribute("name");
+    } else {
+        el.disabled = true;
+    }
+}"""
 
 
 def _named(name: str) -> str:
@@ -518,15 +575,14 @@ def _enabled(name: str) -> str:
     A disabled control never submits, so ``Form.submit`` gives it no
     position among a name's values. The attribute, not ``:disabled``: a
     control in a disabled ``<fieldset>`` is one ``find_form`` keeps.
+
+    Args:
+        name: The field name to match.
+
+    Returns:
+        The selector, for ``query_selector_all`` on the form.
     """
     return f"{_named(name)}:not([disabled])"
-
-
-_DISABLE_UNLESS_SUBMIT = """(el) => {
-    if (el.type !== "submit" && el.type !== "image") {
-        el.disabled = true;
-    }
-}"""
 
 
 _ADD_MISSING_OPTIONS = """(el, values) => {

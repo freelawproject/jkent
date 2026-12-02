@@ -14,7 +14,7 @@ to a transient, burning the request with its retry budget untouched.
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from typing import Any, cast
 from urllib.parse import urlencode
 
@@ -25,6 +25,7 @@ from playwright.async_api import ElementHandle, Page, Route, async_playwright
 
 from jkent.common.exceptions import TransientException, TransientKind
 from jkent.common.page_element import PageElement
+from jkent.common.selectors import Selector
 from jkent.common.via import FieldData, ViaFormSubmit
 from jkent.data_types import CSS
 from jkent.driver.via_actions import (
@@ -252,7 +253,7 @@ class TestSubmitsWhatHttpPosts:
         self,
         page: Page,
         form_html: str,
-        data: dict[str, Any] | None = None,
+        data: Mapping[str | Selector, str | list[str | None]] | None = None,
         submit_selector: str | None = None,
     ) -> tuple[str, str]:
         """Return ``(http_body, browser_body)`` for one submission."""
@@ -262,7 +263,9 @@ class TestSubmitsWhatHttpPosts:
         async def serve(route: Route) -> None:
             if route.request.url.endswith("/target"):
                 posted.append(route.request.post_data or "")
-                await route.fulfill(body="<p>done</p>", content_type="text/html")
+                await route.fulfill(
+                    body="<p>done</p>", content_type="text/html"
+                )
             else:
                 await route.fulfill(body=html, content_type="text/html")
 
@@ -280,8 +283,10 @@ class TestSubmitsWhatHttpPosts:
 
         await execute_via_navigation(page, request.via, URL, timeout_ms=5000)
 
-        assert request.request.data is not None
-        return urlencode(request.request.data, doseq=True), posted[-1]
+        # A list of pairs, some holding a value list: what ``Form.submit``
+        # builds, and what the HTTP transport urlencodes.
+        posts = cast("list[tuple[str, Any]]", request.request.data)
+        return urlencode(posts, doseq=True), posted[-1]
 
     async def test_a_disabled_first_button_is_not_the_default_submitter(
         self, page: Page
@@ -367,6 +372,57 @@ class TestSubmitsWhatHttpPosts:
 
         assert browser == http == "q=a&go=1"
         assert len(page.context.pages) == 1
+
+    @pytest.mark.parametrize(
+        ("controls", "data", "submit_selector", "expected"),
+        [
+            (
+                "<input name='x' value='t'><button name='x' value='go'>Go"
+                "</button>",
+                {"x": "new"},
+                None,
+                "x=new",
+            ),
+            (
+                "<input name='x' value='t'><button name='x' value='go'>Go"
+                "</button>",
+                {"x": "t"},
+                None,
+                "x=t",
+            ),
+            (
+                "<input name='t' value='1'>"
+                "<button name='x' value='a'>A</button>"
+                "<button name='x' value='b'>B</button>",
+                {"x": "z"},
+                "[value='b']",
+                "t=1&x=z",
+            ),
+        ],
+        ids=["submitter past the value", "unchanged text", "second button"],
+    )
+    async def test_a_scalar_override_on_the_submitters_name(
+        self,
+        page: Page,
+        controls: str,
+        data: Mapping[str | Selector, str | list[str | None]],
+        submit_selector: str | None,
+        expected: str,
+    ) -> None:
+        """A name's positions are its controls plus the submitter only.
+
+        A submit button that is not the submitter sends nothing, so a value
+        written to it is lost; the submitter sends its pair on its own, so
+        it must not when the override's values stop short of it.
+        """
+        http, browser = await self._bodies(
+            page,
+            f"<form method='post' action='/target'>{controls}</form>",
+            data,
+            submit_selector,
+        )
+
+        assert browser == http == expected
 
 
 #: Each forwarded call: method name, positional and keyword arguments.
