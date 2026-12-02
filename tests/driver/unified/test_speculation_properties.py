@@ -47,6 +47,7 @@ from jkent.driver._speculation_support import (
     SpeculationState,
     build_speculative_request,
 )
+from jkent.driver.database_engine.enums import SpeculationOutcome
 
 pytestmark = pytest.mark.generative
 
@@ -637,5 +638,29 @@ def test_late_hit_below_the_watermark_does_not_reset_the_count() -> None:
         await support.track_outcome(stale, _response(stale, 200))
         assert spec_state.highest_successful_id == 10
         assert spec_state.consecutive_failures == 2
+
+    asyncio.run(run())
+
+
+def test_rejected_200_is_a_miss() -> None:
+    """A 200 the classifier rejected found nothing, whatever its status.
+
+    ``classify`` sees the body, so a soft-error page can come back 200 and
+    still be refused; counting it a hit would widen the window over IDs
+    that hold no record.
+    """
+
+    async def run() -> None:
+        template = _Probe(start=0, stop=0, gap=3)
+        support, spec_state = await _seeded(template)
+        ceiling = spec_state.current_ceiling
+        probe = build_speculative_request(support.scraper, spec_state, 1)
+        outcome = await support.track_outcome(
+            probe, _response(probe, 200), rejected=True
+        )
+        assert outcome is SpeculationOutcome.MISS
+        assert spec_state.highest_successful_id is None
+        assert spec_state.consecutive_failures == 1
+        assert spec_state.current_ceiling == ceiling
 
     asyncio.run(run())

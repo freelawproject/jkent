@@ -432,11 +432,12 @@ class AsyncSpeculationSupport(abc.ABC):
         )
 
     async def track_outcome(
-        self, request: Request, response: Response
+        self, request: Request, response: Response, *, rejected: bool = False
     ) -> SpeculationOutcome | None:
         """Record a speculative probe outcome and extend/stop as needed.
 
-        A 2xx that ``actually_successful`` accepts is a
+        A 2xx that ``actually_successful`` accepts, and the scraper's
+        ``classify`` did not reject, is a
         :attr:`~SpeculationOutcome.HIT`; anything else is a
         :attr:`~SpeculationOutcome.MISS`, or
         :attr:`~SpeculationOutcome.STOPPED` for the miss that stops the
@@ -445,6 +446,12 @@ class AsyncSpeculationSupport(abc.ABC):
         retires the template. A probe that cannot be tracked (no tracking
         fields, or a tracking row no loaded state owns) is logged and
         records nothing.
+
+        Args:
+            request: The probe.
+            response: What came back for it.
+            rejected: Whether ``classify`` already refused the response.
+                It sees the body, so it can refuse a 200.
 
         Returns:
             The outcome recorded, for the worker to store with the probe;
@@ -458,7 +465,7 @@ class AsyncSpeculationSupport(abc.ABC):
         speculative_id = request.speculative_index
         assert speculative_id is not None  # checked by _tracked_state
 
-        is_success = 200 <= response.status_code < 300
+        is_success = not rejected and 200 <= response.status_code < 300
         if is_success and not self.scraper.actually_successful(response):
             is_success = False
 
