@@ -383,7 +383,6 @@ class ScrapeRun:
             self._db = db
             # Owned engine: disposed last, after close_run has used it.
             stack.push_async_callback(engine.dispose)
-        stack.push_async_callback(db.close_run)
 
         config = self.config
         await db.init_run_metadata(
@@ -397,6 +396,10 @@ class ScrapeRun:
             jitter=config.retry_jitter,
             seed_params=config.seed_params,
         )
+        # Armed only once the database is this run's: an open refused for
+        # another scraper's database must leave that run's rows as it found
+        # them.
+        stack.push_async_callback(db.close_run)
         return db
 
     async def _restore_cookies(
