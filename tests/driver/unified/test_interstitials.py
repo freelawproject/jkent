@@ -605,7 +605,7 @@ class TestCloudflareFocusProbeJs:
     """
 
     @pytest.fixture
-    def probe(self) -> Iterator[_Probe]:
+    def probe(self, require_browser: None) -> Iterator[_Probe]:
         """Evaluate the real probe JS against the fixture DOM."""
         with sync_playwright() as p:
             browser = p.chromium.launch()
