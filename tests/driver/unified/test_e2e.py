@@ -264,9 +264,13 @@ async def test_a_reactive_lane_runs_alongside_the_default_lane(
     # timed; the wait is bounded so a lane that does wait fails, not hangs.
     pages_served = asyncio.Event()
     file_waited_out = False
+    pages_during_file = 0
 
     async def page(request: web.Request) -> web.Response:
+        nonlocal pages_during_file
         served.append(request.path)
+        if request.path.startswith("/page") and files_in_flight:
+            pages_during_file += 1
         if sum(path.startswith("/page") for path in served) == fan_out:
             pages_served.set()
         return web.Response(text="<html></html>", content_type="text/html")
@@ -316,9 +320,9 @@ async def test_a_reactive_lane_runs_alongside_the_default_lane(
         f"the pages never got through while a file was in flight: {served}"
     )
     assert most_files_in_flight == 1
-    last_page = max(i for i, path in enumerate(served) if "page" in path)
-    first_file = min(i for i, path in enumerate(served) if "file" in path)
-    assert last_page < first_file, served
+    assert pages_during_file >= 1, (
+        f"no page was served while a file was in flight: {served}"
+    )
     # The probed default lane said where it ended up.
     assert "Rate-limit probe on lane 'default'" in caplog.text
     assert "declared 1 request per 0.005s" in caplog.text
