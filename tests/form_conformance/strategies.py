@@ -59,6 +59,13 @@ single behaviour:
 * :func:`select_override_cases` — POST forms whose ``<select>`` /
   ``<select multiple>`` are overridden via ``data=``, sometimes with a value
   no option carries, which the browser transports must inject.
+* :func:`split_group_cases` — a radio/checkbox group split in two by other
+  fields, overridden via ``data=``.
+* :func:`split_select_cases` — two same-named ``<select multiple>`` with
+  other fields between, overridden (sometimes with what they render).
+* :func:`blank_postback_cases` — a postback form whose ``__EVENTTARGET`` is
+  set blank, which submits with the first submit control.
+* :func:`deferred_cases` — overridden cases whose overrides are resolvers.
 * :func:`wild_name_cases` — any of the above, with every field name wrapped
   in punctuation a CSS selector treats specially (quotes, backslashes,
   brackets). Probes the browser fill path's lookup of controls by name.
@@ -919,6 +926,151 @@ def select_override_cases(draw: DrawFn) -> FormCase:
     )
 
 
+def _around(
+    draw: DrawFn, first: Control, second: Control, idx: int
+) -> tuple[Control, ...]:
+    """``first`` and ``second`` with uniquely named fields between them.
+
+    One or two text/hidden fields always sit between the two, so a value
+    submitted at the wrong one shows; up to one more sits at either end.
+    The form ends with a submit control.
+    """
+    before, idx = _plain_controls(draw, (TEXT, HIDDEN), idx, 0, 1)
+    middle, idx = _plain_controls(draw, (TEXT, HIDDEN), idx, 1, 2)
+    after, idx = _plain_controls(draw, (TEXT, HIDDEN), idx, 0, 1)
+    return (
+        *before,
+        first,
+        *middle,
+        second,
+        *after,
+        _single_submit(draw, idx),
+    )
+
+
+@st.composite
+def split_group_cases(draw: DrawFn) -> FormCase:
+    """A radio/checkbox group split in two by other fields, overridden.
+
+    The browser checks the boxes carrying the values wherever they sit, so
+    each submits at its box, on either side of the fields between.
+    """
+    kind = draw(st.sampled_from((CHECKBOXES, RADIOS)))
+    options = _tokens(draw, 2, 5)
+    cut = draw(st.integers(min_value=1, max_value=len(options) - 1))
+    halves = (options[:cut], options[cut:])
+    if kind == RADIOS:
+        # One radio checked in the whole group, or none.
+        chosen = draw(st.sampled_from([(), *[(o,) for o in options]]))
+    else:
+        chosen = _subset(draw, options)
+    first, second = (
+        Control(
+            kind=kind,
+            name="n0",
+            elem_id=f"c{j}",
+            options=half,
+            chosen=tuple(o for o in half if o in chosen),
+            type_case=draw(_TYPE_CASES),
+        )
+        for j, half in enumerate(halves)
+    )
+    whole = Control(kind=kind, name="n0", elem_id="c0", options=options)
+    return FormCase(
+        method="POST",
+        controls=_around(draw, first, second, 2),
+        group_overrides=(("n0", _group_override(draw, whole)),),
+    )
+
+
+@st.composite
+def split_select_cases(draw: DrawFn) -> FormCase:
+    """Two same-named ``<select multiple>`` with other fields between.
+
+    Each select takes the override's values its options carry that the
+    other has not taken, and submits them where it sits; a value neither
+    carries goes to the first. Overriding with exactly what the selects
+    render submits the form as rendered.
+    """
+    pool = _tokens(draw, 2, 5)
+    selects: list[Control] = []
+    for j in range(2):
+        options = tuple(
+            draw(st.lists(st.sampled_from(pool), min_size=1, unique=True))
+        )
+        selects.append(
+            Control(
+                kind=MULTISELECT,
+                name="n0",
+                elem_id=f"c{j}",
+                options=options,
+                chosen=_subset(draw, options),
+            )
+        )
+    first, second = selects
+    rendered = tuple(o for c in selects for o in c.options if o in c.chosen)
+    whole = Control(
+        kind=MULTISELECT,
+        name="n0",
+        elem_id="c0",
+        options=tuple(dict.fromkeys((*first.options, *second.options))),
+    )
+    override = (
+        rendered if draw(st.booleans()) else _select_override(draw, whole)
+    )
+    return FormCase(
+        method="POST",
+        controls=_around(draw, first, second, 2),
+        select_overrides=(("n0", override),),
+    )
+
+
+@st.composite
+def blank_postback_cases(draw: DrawFn) -> FormCase:
+    """A :func:`postback_cases` form whose ``__EVENTTARGET`` is set blank.
+
+    A blank target is no postback: the form is submitted with its first
+    submit control, as with no target at all.
+    """
+    case = draw(postback_cases())
+    first = next(c for c in case.controls if c.kind == SUBMIT)
+    return replace(
+        case,
+        controls=tuple(
+            replace(c, activated=c is first) for c in case.controls
+        ),
+        scalar_overrides=(("__EVENTTARGET", ""),),
+        postback=False,
+    )
+
+
+@st.composite
+def deferred_cases(draw: DrawFn) -> FormCase:
+    """Overridden forms whose overrides are resolvers returning them.
+
+    A resolver's result is placed where the value itself would be: at the
+    boxes and options carrying it, at each control of a repeated name, and
+    with the submit control it leaves the form to.
+    """
+    case = draw(
+        st.one_of(
+            group_override_cases(),
+            split_group_cases(),
+            duplicate_value_group_cases(),
+            select_override_cases(),
+            split_select_cases(),
+            duplicate_fill_cases(),
+            ragged_fill_cases(),
+            shared_scalar_cases(),
+            repeated_select_cases(),
+            postback_cases(),
+            blank_postback_cases(),
+            extra_cases(),
+        )
+    )
+    return replace(case, deferred=True)
+
+
 # Punctuation a field name may carry, every character a CSS selector treats
 # specially among it: a quote or backslash ends or escapes a ``[name="…"]``
 # string, the rest are combinators and attribute syntax. No letter or
@@ -986,8 +1138,10 @@ def wild_name_cases(draw: DrawFn) -> FormCase:
             default_submitter_cases(),
             buttonless_cases(),
             group_override_cases(),
+            split_group_cases(),
             duplicate_value_group_cases(),
             select_override_cases(),
+            split_select_cases(),
         )
     )
     return _renamed(draw, case)
