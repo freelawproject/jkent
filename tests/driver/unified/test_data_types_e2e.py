@@ -147,33 +147,46 @@ async def test_archive_pipeline_downloads_files(
         archive_handler=LocalAsyncStreamingArchiveHandler(storage_dir),
     )
 
-    assert len(results) > 0
+    # Keyed by download URL, so each case's file is checked against that
+    # case: one file reused for every case, or files crossed between
+    # cases, fails the content check.
+    file_paths: list[Path] = []
 
-    opinion_results = [r for r in results if "opinion_file" in r]
-    assert len(opinion_results) == len([c for c in CASES if c.has_opinion])
-    for result in opinion_results:
+    opinions = {r["download_url"]: r for r in results if "opinion_file" in r}
+    opinion_cases = [c for c in CASES if c.has_opinion]
+    assert set(opinions) == {
+        f"{server_url}/opinions/{c.docket}.pdf" for c in opinion_cases
+    }
+    for case in opinion_cases:
+        result = opinions[f"{server_url}/opinions/{case.docket}.pdf"]
         file_path = Path(result["opinion_file"])
-        assert file_path.exists()
         assert storage_dir in file_path.parents
-        assert file_path.read_bytes().startswith(b"%PDF")
+        content = file_path.read_bytes()
+        assert content.startswith(b"%PDF")
+        assert case.case_name.encode() in content
+        file_paths.append(file_path)
 
-    oral_arg_results = [r for r in results if "oral_argument_file" in r]
-    assert len(oral_arg_results) == len(
-        [c for c in CASES if c.has_oral_argument]
-    )
-    for result in oral_arg_results:
+    oral_arguments = {
+        r["download_url"]: r for r in results if "oral_argument_file" in r
+    }
+    oral_argument_cases = [c for c in CASES if c.has_oral_argument]
+    assert set(oral_arguments) == {
+        f"{server_url}/oral-arguments/{c.docket}.mp3"
+        for c in oral_argument_cases
+    }
+    for case in oral_argument_cases:
+        result = oral_arguments[
+            f"{server_url}/oral-arguments/{case.docket}.mp3"
+        ]
         file_path = Path(result["oral_argument_file"])
-        assert file_path.exists()
         assert storage_dir in file_path.parents
+        content = file_path.read_bytes()
         # MP3 sync word
-        assert file_path.read_bytes().startswith(b"\xff\xfb")
+        assert content.startswith(b"\xff\xfb")
+        assert case.case_name.encode() in content
+        file_paths.append(file_path)
 
-    archived = [
-        r for r in results if "opinion_file" in r or "oral_argument_file" in r
-    ]
-    assert len(archived) > 0
-    for result in archived:
-        assert server_url in result["download_url"]
+    assert len(set(file_paths)) == len(file_paths)
 
 
 # --- accumulated_data flow (was test_accumulated_data.py) -----------------
