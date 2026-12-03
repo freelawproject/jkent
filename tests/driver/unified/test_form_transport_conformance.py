@@ -58,9 +58,11 @@ failure attributes cleanly):
 * :func:`test_group_overrides_match_browser` — radio/checkbox groups
   overridden via ``data=``: the browser transports uncheck what the override
   dropped and inject a hidden input for a value no box carries.
+  Order-sensitive: a checked box submits where it sits.
 * :func:`test_select_overrides_match_browser` — ``<select>`` overrides via
   ``data=``: the browser transports select exactly the override, injecting
-  an ``<option>`` for a value no option carries.
+  an ``<option>`` for a value no option carries. Order-sensitive: the
+  values submit at the select, in option order.
 * :func:`test_wild_names_match_browser` — field names carrying quotes,
   backslashes and brackets, which the fill path looks controls up by.
 
@@ -85,7 +87,14 @@ from tests.form_conformance import harness as harness_module
 from tests.form_conformance import strategies as strat
 from tests.form_conformance.echo_server import Canonical, diff_message
 from tests.form_conformance.harness import Harness
-from tests.form_conformance.model import SUBMIT, TEXT, Control, FormCase
+from tests.form_conformance.model import (
+    CHECKBOXES,
+    MULTISELECT,
+    SUBMIT,
+    TEXT,
+    Control,
+    FormCase,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -332,7 +341,40 @@ def test_repeated_selects_match_browser(
     _check(harness, case, ordered=True)
 
 
+# A checkbox group with an unchecked box, then another field: the box's
+# value is submitted where the box sits, not after the form's last field.
+_GROUP_BEFORE_TEXT = FormCase(
+    method="POST",
+    controls=(
+        Control(
+            kind=CHECKBOXES,
+            name="n0",
+            elem_id="c0",
+            options=("a", "b"),
+            chosen=("a",),
+        ),
+        Control(kind=TEXT, name="n1", elem_id="c1", value="x"),
+        Control(
+            kind=SUBMIT, name="s0", elem_id="c2", label="go", activated=True
+        ),
+    ),
+    group_overrides=(("n0", ("a", "b")),),
+)
+
+
 @given(case=strat.group_override_cases())
+@example(case=_GROUP_BEFORE_TEXT)
+# Checked boxes submit in document order, whatever order the override has.
+@example(
+    case=replace(
+        _GROUP_BEFORE_TEXT,
+        controls=(
+            replace(_GROUP_BEFORE_TEXT.controls[0], chosen=()),
+            *_GROUP_BEFORE_TEXT.controls[1:],
+        ),
+        group_overrides=(("n0", ("b", "a")),),
+    )
+)
 @_SETTINGS
 def test_group_overrides_match_browser(
     harness: Harness, case: FormCase
@@ -342,14 +384,47 @@ def test_group_overrides_match_browser(
     ``Form.submit`` puts the override in ``field_data``, which the HTTP
     transport posts verbatim; the Playwright fill path must set the group to
     those values — unchecking rendered boxes the override left out — and
-    send any value no box carries as a hidden input. Unordered, as for
-    extra fields: an override for a group with nothing rendered checked is a
-    new key, appended after the rendered defaults.
+    send any value no box carries as a hidden input. Order-sensitive: a
+    checked box submits where it sits, in document order, and only a value
+    no box carries goes after the rendered fields.
     """
-    _check(harness, case, ordered=False)
+    _check(harness, case, ordered=True)
+
+
+# A multi-select with one option selected, then another field: the
+# override's values are all submitted at the select.
+_MULTISELECT_BEFORE_TEXT = FormCase(
+    method="POST",
+    controls=(
+        Control(
+            kind=MULTISELECT,
+            name="n0",
+            elem_id="c0",
+            options=("a", "b"),
+            chosen=("a",),
+        ),
+        Control(kind=TEXT, name="n1", elem_id="c1", value="x"),
+        Control(
+            kind=SUBMIT, name="s0", elem_id="c2", label="go", activated=True
+        ),
+    ),
+    select_overrides=(("n0", ("a", "b")),),
+)
 
 
 @given(case=strat.select_override_cases())
+@example(case=_MULTISELECT_BEFORE_TEXT)
+# Nothing selected: the select still has its position.
+@example(
+    case=replace(
+        _MULTISELECT_BEFORE_TEXT,
+        controls=(
+            replace(_MULTISELECT_BEFORE_TEXT.controls[0], chosen=()),
+            *_MULTISELECT_BEFORE_TEXT.controls[1:],
+        ),
+        select_overrides=(("n0", ("b", "z", "a")),),
+    )
+)
 @_SETTINGS
 def test_select_overrides_match_browser(
     harness: Harness, case: FormCase
@@ -360,9 +435,10 @@ def test_select_overrides_match_browser(
     transport posts it, whether or not an option carries each value. The
     Playwright fill path must select exactly those options, injecting an
     ``<option>`` for a value the select lacks — the oracle's form has that
-    option rendered. Unordered, as for group overrides.
+    option rendered. Order-sensitive: the values submit at the select, in
+    option order.
     """
-    _check(harness, case, ordered=False)
+    _check(harness, case, ordered=True)
 
 
 @given(case=strat.wild_name_cases())
