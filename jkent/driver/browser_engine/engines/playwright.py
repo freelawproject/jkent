@@ -10,7 +10,6 @@ persistent path does not (matches today's behaviour).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import asynccontextmanager
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
@@ -29,7 +28,6 @@ from jkent.driver.browser_engine.engines.base import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
     from pathlib import Path
 
     from playwright.async_api import (
@@ -128,17 +126,12 @@ class PlaywrightEngine(BrowserEngine):
             and self._browser_profile.persistent_context
         )
 
-    @asynccontextmanager
-    @override
-    async def _session(self) -> AsyncIterator[None]:
-        self._playwright = await async_playwright().start()
-        try:
-            yield
-        finally:
-            await close_quietly("playwright", self._playwright.stop)
-            self._playwright = None
-
     async def _open_context(self) -> BrowserContext:
+        # The driver lives as long as the browser, not the acquire: a dead
+        # Node.js driver is a "Connection closed" crash too, and a restart
+        # that reused it would launch into the same dead connection.
+        if self._playwright is None:
+            self._playwright = await async_playwright().start()
         if self._persistent:
             self._browser_context = await self._launch_persistent()
         else:
@@ -151,8 +144,11 @@ class PlaywrightEngine(BrowserEngine):
             await close_quietly("browser context", self._browser_context.close)
         if self._browser_obj is not None:
             await close_quietly("browser", self._browser_obj.close)
+        if self._playwright is not None:
+            await close_quietly("playwright", self._playwright.stop)
         self._browser_context = None
         self._browser_obj = None
+        self._playwright = None
 
     @override
     def _check_restartable(self) -> None:

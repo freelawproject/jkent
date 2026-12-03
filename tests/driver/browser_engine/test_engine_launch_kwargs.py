@@ -96,6 +96,9 @@ class _FakePlaywright:
         self.firefox = _Launcher()
         self.webkit = _Launcher()
 
+    async def stop(self) -> None:
+        return None
+
 
 def _playwright_engine(
     **kwargs: Any,
