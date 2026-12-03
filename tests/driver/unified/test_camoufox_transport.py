@@ -10,8 +10,10 @@ engine-selection delta and crash predicate are in
 ``test_engine_selection.py``, off this module's camoufox xdist group.
 
 As there, a real headless engine, not a stub. The
-archive conformance methods drive a real Firefox download; the pdf.js inline
-render, the other Firefox archive shape, is pinned by the via-less PDF test.
+archive conformance methods drive a real Firefox download, and the via-less
+PDF test pins a direct ``application/pdf`` download: the engine's profile
+disables pdf.js, so Firefox downloads the file rather than rendering it. The
+inline-render archive branch is covered in ``test_playwright_archive.py``.
 """
 
 from __future__ import annotations
@@ -207,8 +209,11 @@ class TestCamoufoxClassification(ClassificationConformance):
 
 
 async def test_via_less_pdf_is_archived_not_displayed() -> None:
-    """Firefox opens an ``application/pdf`` in pdf.js rather than downloading
-    it; the archive must still be the file's bytes (the inline branch)."""
+    """A via-less ``application/pdf`` archive is the file's bytes on Firefox.
+
+    The engine's profile disables pdf.js, so the navigation is a download,
+    not an inline render; the inline branch is covered in
+    ``test_playwright_archive.py``."""
     transport = _camoufox_transport(_Scraper(), headless=True)
     await transport.open()
     try:
