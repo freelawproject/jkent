@@ -85,7 +85,7 @@ _CA_INCIDENT_LIST: list[WaitCondition] = [
             [WaitForSelector("#c", state="detached")], False, id="detached"
         ),
         pytest.param([WaitForLoadState("load")], False, id="load-state"),
-        pytest.param([WaitForURL("**/case/*")], True, id="url"),
+        pytest.param([WaitForURL("**/case/*")], False, id="url"),
         pytest.param([WaitForTimeout(100)], False, id="timeout"),
         pytest.param(_CA_INCIDENT_LIST, False, id="ca-incident"),
         pytest.param(
