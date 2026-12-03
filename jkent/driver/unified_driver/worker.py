@@ -32,7 +32,12 @@ from jkent.common.exceptions import (
     SpeculationHTTPFailure,
     TransientException,
 )
-from jkent.data_types import ArchiveResponse, DriverRequirement, Response
+from jkent.data_types import (
+    ArchiveResponse,
+    DriverRequirement,
+    HTTPCodeType,
+    Response,
+)
 from jkent.driver.database_engine.enums import SpeculationOutcome
 from jkent.driver.unified_driver.pool import sleep_unless_stopped
 from jkent.driver.unified_driver.rate_limiter import RateLimiter
@@ -425,7 +430,9 @@ class PoolWorker:
                 await self._handle_speculation_http(request_id, request, e)
             except PersistentHTTPResponseException as e:
                 outcome = obs.Outcome.PERSISTENT_HTTP
-                self._server_answered = True
+                # A pre-resolved response was captured earlier, so it says
+                # nothing about the server now.
+                self._server_answered = not preresolved
                 # Classifier said this status is persistent: no retry. Persist
                 # the observed response (body/headers travel on the exception)
                 # so the failure is inspectable from the run db.
@@ -495,6 +502,8 @@ class PoolWorker:
         Raises:
             RuntimeError: If the row carries no stored response, which is a
                 bug in the enqueue path rather than a retryable condition.
+            PersistentHTTPResponseException: If the scraper's classifier
+                does not accept the stored response.
         """
         response = await self._storage.load_preresolved_response(
             request_id, request
@@ -504,6 +513,17 @@ class PoolWorker:
             # the enqueue path, not a retryable condition.
             raise RuntimeError(
                 f"pre-resolved request {request_id} has no stored response"
+            )
+        # Promotion takes any capture that got a response, so the scraper's
+        # classifier has not seen this one yet. A captured response cannot
+        # be fetched again, so even a transient verdict is final; the row
+        # already holds the body, so none travels on the exception.
+        verdict = self._scraper.classify(
+            response.status_code, response.headers, response.content
+        )
+        if verdict is not HTTPCodeType.SUCCESSFUL:
+            raise PersistentHTTPResponseException(
+                response.status_code, response.url
             )
         with obs.phase(obs.Phase.STEP):
             await self._executor.complete_request(
