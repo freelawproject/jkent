@@ -71,8 +71,8 @@ RADIOS: Kind = "radios"
 SUBMIT: Kind = "submit"
 # Disabled variants — rendered with a submit-worthy value/checked state, but a
 # browser never submits a disabled control. ``find_form``'s union XPath filters
-# them out (``not(@disabled)``); these assert it stays in lockstep with the
-# oracle, which omits them too.
+# them out; these assert it stays in lockstep with the oracle, which omits
+# them too.
 DISABLED_TEXT: Kind = "disabled_text"
 DISABLED_CHECKBOX: Kind = "disabled_checkbox"
 
@@ -230,6 +230,39 @@ class Control:
 
 
 @dataclass(frozen=True)
+class Fieldset:
+    """A ``<fieldset disabled>`` around a contiguous run of controls.
+
+    Each tuple holds ``elem_id`` values, and the three runs sit one after
+    another in the form: ``legend`` inside the fieldset's first
+    ``<legend>``, ``second_legend`` inside a second ``<legend>``, then
+    ``body`` bare. A control in the first legend is not disabled; every
+    other one is, and a browser submits none of them. ``second_legend`` is
+    empty whenever ``legend`` is, or it would be the first.
+    """
+
+    legend: tuple[str, ...] = ()
+    second_legend: tuple[str, ...] = ()
+    body: tuple[str, ...] = ()
+
+    @property
+    def disabled(self) -> frozenset[str]:
+        """``elem_id`` of every control the fieldset disables."""
+        return frozenset((*self.second_legend, *self.body))
+
+    def segment(self, elem_id: str) -> str:
+        """Which run ``elem_id`` sits in, ``"out"`` outside the fieldset."""
+        for label, ids in (
+            ("legend", self.legend),
+            ("second_legend", self.second_legend),
+            ("body", self.body),
+        ):
+            if elem_id in ids:
+                return label
+        return "out"
+
+
+@dataclass(frozen=True)
 class FormCase:
     """A whole generated form plus the chosen submission."""
 
@@ -286,6 +319,8 @@ class FormCase:
     # all the same (the oracle through ``requestSubmit``, as nothing in it
     # can be clicked).
     form_hidden: bool = False
+    # A ``<fieldset disabled>`` around some of the controls.
+    fieldset: Fieldset | None = None
 
     FORM_ID = "f"
 
@@ -340,9 +375,32 @@ class FormCase:
             f'action="{_attr(action)}"{style}>'
         )
 
+    def _render(self, controls: list[Control] | tuple[Control, ...]) -> str:
+        """``controls`` rendered in order, the fieldset's runs wrapped."""
+        fieldset = self.fieldset
+        if fieldset is None:
+            return "".join(c.render() for c in controls)
+        parts: list[str] = []
+        previous = "out"
+        for c in [*controls, None]:
+            segment = "out" if c is None else fieldset.segment(c.elem_id)
+            if segment != previous:
+                if previous in ("legend", "second_legend"):
+                    parts.append("</legend>")
+                if previous != "out" and segment == "out":
+                    parts.append("</fieldset>")
+                if previous == "out" and segment != "out":
+                    parts.append("<fieldset disabled>")
+                if segment in ("legend", "second_legend"):
+                    parts.append("<legend>")
+                previous = segment
+            if c is not None:
+                parts.append(c.render())
+        return "".join(parts)
+
     def rendered_html(self, action: str) -> str:
         """The form as a server sends it (no extra fields)."""
-        body = "".join(c.render() for c in self.controls)
+        body = self._render(self.controls)
         return _page(self._form_open(action) + body + "</form>")
 
     def oracle_html(self, action: str) -> str:
@@ -353,7 +411,7 @@ class FormCase:
         surplus values of rendered names first, in the order of their
         names' first controls, then extras, the names no control carries.
         """
-        body = "".join(c.render() for c in self._oracle_controls())
+        body = self._render(self._oracle_controls())
         first: dict[str, int] = {}
         for i, c in enumerate(self.controls):
             first.setdefault(c.name, i)
@@ -377,8 +435,13 @@ class FormCase:
         return next(c for c in self.controls if c.name == name)
 
     def _members(self, name: str) -> list[Control]:
-        """Every control sharing ``name``, in document order."""
-        return [c for c in self.controls if c.name == name]
+        """Every enabled control sharing ``name``, in document order."""
+        disabled = self.fieldset.disabled if self.fieldset else frozenset()
+        return [
+            c
+            for c in self.controls
+            if c.name == name and c.elem_id not in disabled
+        ]
 
     def _resolved_list(
         self, name: str, values: tuple[str | None, ...]

@@ -15,6 +15,8 @@ single behaviour:
 * :func:`get_multivalue_cases` — GET forms with a checkbox group / multi-select
   that submits a key more than once. Probes repeated-key query encoding.
 * :func:`disabled_cases` — POST forms with at least one disabled control.
+* :func:`fieldset_cases` — POST forms with a ``<fieldset disabled>`` around
+  some controls, submit controls among them, and a ``<legend>`` or two.
 * :func:`hidden_form_cases` — a ``display:none`` form, which is in the DOM
   but never visible.
 * :func:`extra_cases` — POST forms with at least one field added only via
@@ -90,6 +92,7 @@ from tests.form_conformance.model import (
     TEXT,
     TEXTAREA,
     Control,
+    Fieldset,
     FormCase,
 )
 
@@ -570,6 +573,70 @@ def disabled_cases(draw: DrawFn) -> FormCase:
 
 
 @st.composite
+def fieldset_cases(draw: DrawFn) -> FormCase:
+    """A ``<fieldset disabled>`` around a run of controls.
+
+    A browser submits nothing the fieldset disables, but a control in its
+    first ``<legend>`` is exempt, while one in a second ``<legend>`` is
+    not. Submit controls sit among the others, so the default submitter
+    is the first one the fieldset leaves enabled. Nothing in the
+    fieldset is filled: a disabled control cannot be typed into.
+    """
+    controls, idx = _plain_controls(
+        draw, (*_INPUT_KINDS, *_CROSS_KINDS), 0, 1, 4
+    )
+    for _ in range(draw(st.integers(min_value=0, max_value=2))):
+        controls.append(
+            _styled_submit(
+                draw,
+                idx,
+                name=draw(st.sampled_from(["", "fs"])),
+                activated=False,
+            )
+        )
+        idx += 1
+    controls = list(draw(st.permutations(controls)))
+    start = draw(st.integers(min_value=0, max_value=len(controls) - 1))
+    stop = draw(st.integers(min_value=start + 1, max_value=len(controls)))
+    ids = [c.elem_id for c in controls[start:stop]]
+    legend = draw(st.integers(min_value=0, max_value=len(ids)))
+    second = (
+        draw(st.integers(min_value=0, max_value=len(ids) - legend))
+        if legend
+        else 0
+    )
+    fieldset = Fieldset(
+        legend=tuple(ids[:legend]),
+        second_legend=tuple(ids[legend : legend + second]),
+        body=tuple(ids[legend + second :]),
+    )
+    inside = {*ids}
+    controls = [
+        replace(c, fill=False) if c.elem_id in inside else c for c in controls
+    ]
+    controls.append(
+        _styled_submit(
+            draw,
+            idx,
+            name=draw(st.sampled_from(["", "s0"])),
+            activated=False,
+        )
+    )
+    first = next(
+        i
+        for i, c in enumerate(controls)
+        if c.kind == SUBMIT and c.elem_id not in fieldset.disabled
+    )
+    controls[first] = replace(controls[first], activated=True)
+    return FormCase(
+        method="POST",
+        controls=tuple(controls),
+        fieldset=fieldset,
+        explicit_submitter=draw(st.booleans()),
+    )
+
+
+@st.composite
 def extra_cases(draw: DrawFn) -> FormCase:
     controls, idx = _plain_controls(draw, _INPUT_KINDS, 0, 0, 3)
     controls.append(_single_submit(draw, idx))
@@ -788,6 +855,7 @@ def wild_name_cases(draw: DrawFn) -> FormCase:
             repeated_select_cases(),
             hidden_form_cases(),
             disabled_cases(),
+            fieldset_cases(),
             extra_cases(),
             multi_submit_cases(),
             default_submitter_cases(),

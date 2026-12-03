@@ -81,6 +81,19 @@ _SUBMIT_ATTR_PREDICATE = re.compile(
 )
 _CSS_ID_SELECTOR = re.compile(r"#(?P<id>[-\w]+)")
 
+# XPath predicates true of a form control that is not disabled. A control is
+# disabled by its own ``disabled`` attribute, and by any ``<fieldset
+# disabled>`` it sits in, unless it sits in that fieldset's first
+# ``<legend>`` child. Every such fieldset is an ancestor; the ones whose
+# first legend holds the control are found through that legend, so the
+# control is enabled when the two counts agree.
+_ENABLED = (
+    "[not(@disabled)]"
+    "[count(ancestor::fieldset[@disabled]) = count("
+    "ancestor::legend[not(preceding-sibling::legend)]"
+    "/parent::fieldset[@disabled])]"
+)
+
 
 def _normalize_selector_key(key: str | Selector) -> str:
     """Unwrap a ``CSS``/``XPath`` ``data`` key to the plain field name.
@@ -1117,18 +1130,18 @@ class PageElement:
         #
         # The submittability filters live in the XPath, not a Python loop: a
         # control submits only when it carries a non-empty name (`@name != ''`)
-        # and is not disabled (`not(@disabled)` — disabled controls are barred
-        # from submission and must not be filled on the Playwright replay path).
+        # and is not disabled (`_ENABLED` — disabled controls are barred from
+        # submission and must not be filled on the Playwright replay path).
         # Encoding both predicates per tag means the union yields only the
         # controls a browser would send, so the loop never re-tests them. The
         # one exception is an unnamed input/button: it sends nothing, but as a
         # submit control it can still be the form's default submitter, so it
         # is kept for the loop to sort out.
         control_elements = form_elem.checked_xpath(
-            ".//input[not(@disabled)] | "
-            ".//button[not(@disabled)] | "
-            ".//select[@name != ''][not(@disabled)] | "
-            ".//textarea[@name != ''][not(@disabled)]",
+            f".//input{_ENABLED} | "
+            f".//button{_ENABLED} | "
+            f".//select[@name != '']{_ENABLED} | "
+            f".//textarea[@name != '']{_ENABLED}",
             "form controls",
             min_count=0,
         )
