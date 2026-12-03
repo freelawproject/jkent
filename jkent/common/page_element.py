@@ -458,6 +458,23 @@ def _submitter_pairs(field: FormField) -> list[tuple[str, str]]:
     return [(field.name, field.value or "")]
 
 
+def _sets_event_target(field_data: FieldData) -> bool:
+    """Whether ``field_data`` sets ``__EVENTTARGET``, as a postback does.
+
+    The browser transports' test, so both sides take the same path.
+
+    Args:
+        field_data: The merged pairs the form would submit.
+
+    Returns:
+        Whether an ``__EVENTTARGET`` pair carries a value, a resolver
+        included.
+    """
+    return any(
+        name == "__EVENTTARGET" and bool(value) for name, value in field_data
+    )
+
+
 @dataclass(frozen=True)
 class Form:
     """Represents an HTML <form> element with its fields and submission details.
@@ -533,6 +550,38 @@ class Form:
                         return field
         return submits[0]
 
+    def _slots(self, activated_submit: FormField | None) -> list[_Slot]:
+        """One slot per control, in document order.
+
+        A browser submits only the activated submit control's pairs, not
+        every submit button in the form.
+
+        Args:
+            activated_submit: The submit control the form is submitted
+                with, or ``None`` for none.
+
+        Returns:
+            The form's submission places.
+        """
+        slots: list[_Slot] = []
+        for field in self.fields:
+            if field.field_type in ("submit", "image"):
+                if field is activated_submit:
+                    slots.extend(
+                        _Slot(name, value)
+                        for name, value in _submitter_pairs(field)
+                    )
+                continue
+            slots.append(
+                _Slot(
+                    field.name,
+                    field.value or "",
+                    _slot_kind(field.field_type),
+                    field.checked,
+                )
+            )
+        return slots
+
     def submit(
         self,
         data: Mapping[str | Selector, str | list[str | None] | FieldResolver]
@@ -547,7 +596,10 @@ class Form:
         browser sends. ``submit_selector`` chooses which (by id/name/value —
         see :meth:`_activated_submit`); without it, the first submit control is
         used, as on implicit submission. A different button's value can also be
-        forced via ``data``.
+        forced via ``data``. Without a ``submit_selector``, ``data`` that
+        sets ``__EVENTTARGET`` is an ASP.NET postback, which the browser
+        transports fire with a bare ``form.submit()``: no submit control's
+        pair is included then.
 
         Args:
             data: Optional field overrides (merged with defaults). A list
@@ -580,32 +632,20 @@ class Form:
         # The engine-prefixed string form: what the transport resolves and
         # what the via stores.
         submit_string = _normalize_submit_selector(submit_selector)
-        activated_submit = self._activated_submit(submit_string)
-        # One slot per control, in document order. A browser submits only
-        # the activated submit control's name/value, not every submit button
-        # in the form.
-        slots: list[_Slot] = []
-        for field in self.fields:
-            if field.field_type in ("submit", "image"):
-                if field is activated_submit:
-                    slots.extend(
-                        _Slot(name, value)
-                        for name, value in _submitter_pairs(field)
-                    )
-                continue
-            slots.append(
-                _Slot(
-                    field.name,
-                    field.value or "",
-                    _slot_kind(field.field_type),
-                    field.checked,
-                )
-            )
         by_name = {
             _normalize_selector_key(key): override
             for key, override in (data or {}).items()
         }
-        field_data = _merge_overrides(slots, by_name)
+        # An ``__EVENTTARGET`` postback with no ``submit_selector`` is a
+        # bare ``form.submit()`` in the browser transports, which sends no
+        # submitter; ASP.NET would take any button's pair for the event.
+        posts_back = submit_string is None and _sets_event_target(
+            _merge_overrides(self._slots(None), by_name)
+        )
+        activated_submit = (
+            None if posts_back else self._activated_submit(submit_string)
+        )
+        field_data = _merge_overrides(self._slots(activated_submit), by_name)
 
         # Create request based on method
         method_enum = (

@@ -615,6 +615,65 @@ def test_form_submits_what_a_browser_would(
     assert request.request.data == expected
 
 
+_Overrides = dict[str | Selector, str | list[str | None]]
+
+
+# --- ASP.NET postbacks ----------------------------------------------------
+#
+# Each row is (name, data, submit_selector, submitted data) for one form: a
+# named submit button ahead of the postback's hidden fields.
+
+_POSTBACK_FORM = (
+    '<input type="submit" name="go" value="Search"/>'
+    '<input type="hidden" name="__EVENTTARGET" value=""/>' + _Q
+)
+
+_POSTBACK_CASES: list[
+    tuple[str, _Overrides, Selector | None, list[tuple[str, str]]]
+] = [
+    (
+        "a postback sends no submit control's pair",
+        {"__EVENTTARGET": "grid"},
+        None,
+        [("__EVENTTARGET", "grid"), ("q", "bees")],
+    ),
+    (
+        "an empty __EVENTTARGET is no postback",
+        {"__EVENTTARGET": ""},
+        None,
+        [("go", "Search"), ("__EVENTTARGET", ""), ("q", "bees")],
+    ),
+    (
+        "a submit_selector wins over __EVENTTARGET",
+        {"__EVENTTARGET": "grid"},
+        CSS('[name="go"]'),
+        [("go", "Search"), ("__EVENTTARGET", "grid"), ("q", "bees")],
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("data", "submit_selector", "expected"),
+    [row[1:] for row in _POSTBACK_CASES],
+    ids=[row[0] for row in _POSTBACK_CASES],
+)
+def test_a_postback_submits_what_dopostback_would(
+    data: _Overrides,
+    submit_selector: Selector | None,
+    expected: list[tuple[str, str]],
+):
+    page = _page_from_html(
+        f'<form id="f" action="/x" method="post">{_POSTBACK_FORM}</form>'
+    )
+    form = page.find_form(Selector.XPath("//form[@id='f']"), "f")
+
+    request = form.submit(
+        data=data, submit_selector=submit_selector, step="test"
+    )
+
+    assert request.request.data == expected
+
+
 # --- data= overrides where a browser puts them ------------------------------
 #
 # Each row is (name, controls, data, submitted data). A checkbox/radio group
@@ -629,8 +688,6 @@ _TAGS = (
     '<option value="a" selected>A</option><option value="b">B</option>'
     "</select>"
 )
-
-_Overrides = dict[str | Selector, str | list[str | None]]
 
 _OVERRIDE_CASES: list[tuple[str, str, _Overrides, list[tuple[str, Any]]]] = [
     (

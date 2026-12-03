@@ -38,6 +38,8 @@ failure attributes cleanly):
   even an unnamed one.
 * :func:`test_buttonless_form_matches_browser` — a form with no submit
   control still submits, with no button pair.
+* :func:`test_postback_matches_browser` — an ``__EVENTTARGET`` postback
+  sends no submit control's pair, though the form has some.
 * :func:`test_repeated_get_params_match_browser` — a key submitted more than
   once on a GET form (the queue folds GET params with
   ``urlencode(..., doseq=True)``, so repeated keys repeat).
@@ -608,6 +610,34 @@ def test_buttonless_form_matches_browser(
 
     The HTTP transport posts them with no button pair; the browser
     transports have no submitter to find, so they submit the form itself.
+    """
+    _check(harness, case, ordered=True)
+
+
+# A postback from a form whose first control is a named submit button.
+_POSTBACK = FormCase(
+    method="POST",
+    controls=(
+        Control(kind=SUBMIT, name="btn", elem_id="c0", label="go"),
+        Control(kind=TEXT, name="__EVENTTARGET", elem_id="c1"),
+        Control(kind=TEXT, name="n2", elem_id="c2", value="a"),
+    ),
+    scalar_overrides=(("__EVENTTARGET", "grid"),),
+    explicit_submitter=False,
+    postback=True,
+)
+
+
+@given(case=strat.postback_cases())
+@example(case=_POSTBACK)
+@_SETTINGS
+def test_postback_matches_browser(harness: Harness, case: FormCase) -> None:
+    """An ``__EVENTTARGET`` postback sends no submit control's pair.
+
+    The browser transports fire it as ``__doPostBack`` does, with a bare
+    ``form.submit()``; ``Form.submit`` must leave every button out too, or
+    an ASP.NET server takes the button for the event and ignores
+    ``__EVENTTARGET``.
     """
     _check(harness, case, ordered=True)
 

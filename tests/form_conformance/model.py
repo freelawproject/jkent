@@ -321,6 +321,10 @@ class FormCase:
     form_hidden: bool = False
     # A ``<fieldset disabled>`` around some of the controls.
     fieldset: Fieldset | None = None
+    # Submit as an ASP.NET ``__doPostBack`` does: ``__EVENTTARGET`` set
+    # through ``data=`` and no ``submit_selector``, then a bare
+    # ``form.submit()``, which sends no submit control's pair.
+    postback: bool = False
 
     FORM_ID = "f"
 
@@ -360,7 +364,7 @@ class FormCase:
         HTTP transport send ``0``/``0``. Only the names are the form's to
         decide.
         """
-        if not self.has_submit:
+        if not self.has_submit or self.postback:
             return ()
         sub = self.submitter
         if not sub.submit_as_image:
