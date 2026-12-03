@@ -23,6 +23,7 @@ __all__ = [
     "FieldData",
     "FieldResolver",
     "FieldValue",
+    "FormPlaceholder",
     "Via",
     "ViaFormSubmit",
     "ViaLink",
@@ -82,6 +83,34 @@ FieldResolver = Callable[[], Awaitable[FieldValue]]
 #: return one); an empty list submits nothing, but still says the name was
 #: overridden, so the browser transport clears its rendered controls.
 FieldData = list[tuple[str, FieldValue | FieldResolver]]
+
+
+class FormPlaceholder:
+    """A :data:`FieldResolver` as ``Form.submit`` places it in its pairs.
+
+    ``Form.submit`` stands a resolver in at each place its name's values
+    could go, and only its result says which of those it takes, so
+    :meth:`Request.resolve_deferred_fields` lays the result over them. A
+    resolver a caller put in pairs of their own is not wrapped, and its
+    result replaces each pair it fills.
+
+    Attributes:
+        resolver: The caller's resolver.
+    """
+
+    __slots__ = ("resolver",)
+
+    def __init__(self, resolver: FieldResolver) -> None:
+        """Wrap ``resolver``."""
+        self.resolver = resolver
+
+    def __call__(self) -> Awaitable[FieldValue]:
+        """Call the wrapped resolver.
+
+        Returns:
+            What the resolver returns.
+        """
+        return self.resolver()
 
 
 class ViaFormSubmit(_ViaBase):
