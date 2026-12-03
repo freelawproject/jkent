@@ -259,14 +259,17 @@ class FormCase:
     list_overrides: tuple[tuple[str, tuple[str | None, ...]], ...] = ()
     # ``Form.submit(data=)`` overrides for a radio/checkbox group:
     # ``name -> value`` (scalar) or ``name -> (value, …)`` (list, possibly
-    # empty). The group submits exactly these values: the oracle checks the
-    # boxes carrying them, unchecks the rest, and sends a value no box
-    # carries as a real hidden input, as it does for ``extras``.
+    # empty, in any order). The group submits exactly these values: the
+    # oracle checks the boxes carrying them, unchecks the rest, and sends a
+    # value no box carries as a real hidden input, as it does for
+    # ``extras``. The checked boxes submit in document order, where they
+    # sit, whatever order the override lists them in.
     group_overrides: tuple[tuple[str, str | tuple[str, ...]], ...] = ()
     # ``Form.submit(data=)`` overrides for a ``<select>`` (scalar or list, as
-    # above). The oracle selects exactly these options; a value no option
-    # carries is first added to the select as a real ``<option>``, as the
-    # Playwright fill path injects one.
+    # above). The oracle selects exactly these options, which submit in
+    # option order at the select; a value no option carries is first added
+    # to the select as a real ``<option>``, as the Playwright fill path
+    # injects one.
     select_overrides: tuple[tuple[str, str | tuple[str, ...]], ...] = ()
     # Scalar ``Form.submit(data=)`` overrides for a repeated (same-named)
     # text/hidden/textarea cluster: ``name -> value``. ``Form.submit``
@@ -347,13 +350,21 @@ class FormCase:
 
         Override values with no control to take them become hidden inputs
         after the rendered controls, where ``Form.submit`` places them:
-        surplus values of rendered names first, then extras, the names no
-        control carries.
+        surplus values of rendered names first, in the order of their
+        names' first controls, then extras, the names no control carries.
         """
         body = "".join(c.render() for c in self._oracle_controls())
+        first: dict[str, int] = {}
+        for i, c in enumerate(self.controls):
+            first.setdefault(c.name, i)
         hidden = [
-            *self._surplus_list_values(),
-            *self._unmatched_group_values(),
+            *sorted(
+                [
+                    *self._surplus_list_values(),
+                    *self._unmatched_group_values(),
+                ],
+                key=lambda pair: first[pair[0]],
+            ),
             *self.extras,
         ]
         body += "".join(

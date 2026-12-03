@@ -3,6 +3,8 @@
 Tests checked-query behavior, observer integration, form and link handling.
 """
 
+from typing import Any
+
 import pytest
 from lxml import html
 
@@ -582,10 +584,131 @@ def test_form_submits_what_a_browser_would(
     assert request.request.data == expected
 
 
-# The parsed fields behind three of the rows above: a group collapses to its
-# checked members, a <select> keeps every option, and an input submit's id is
+# --- data= overrides where a browser puts them ------------------------------
+#
+# Each row is (name, controls, data, submitted data). A checkbox/radio group
+# or a <select multiple> submits its override where the browser transport's
+# fill leaves it: at the boxes or options carrying each value, in document
+# order. Only a value nothing carries goes after the rendered fields.
+
+_AFTER = '<input name="after" value="x"/>'
+_GO = '<input type="submit" name="go" value="1"/>'
+_TAGS = (
+    '<select name="tags" multiple>'
+    '<option value="a" selected>A</option><option value="b">B</option>'
+    "</select>"
+)
+
+_Overrides = dict[str | Selector, str | list[str | None]]
+
+_OVERRIDE_CASES: list[tuple[str, str, _Overrides, list[tuple[str, Any]]]] = [
+    (
+        "a multi-select's values stay at the select",
+        _TAGS + _AFTER + _GO,
+        {"tags": ["a", "b"]},
+        [("tags", "a"), ("tags", "b"), ("after", "x"), ("go", "1")],
+    ),
+    (
+        "a multi-select with nothing selected still takes them in place",
+        _TAGS.replace(" selected", "") + _AFTER,
+        {"tags": ["a", "b"]},
+        [("tags", "a"), ("tags", "b"), ("after", "x")],
+    ),
+    (
+        "a multi-select submits in option order, then a value it lacks",
+        _TAGS + _AFTER,
+        {"tags": ["z", "b", "a", "b"]},
+        [("tags", "a"), ("tags", "b"), ("tags", "z"), ("after", "x")],
+    ),
+    (
+        "a multi-select emptied stays marked at the select",
+        _TAGS + _AFTER,
+        {"tags": []},
+        [("tags", []), ("after", "x")],
+    ),
+    (
+        "a checkbox group's values stay at their boxes",
+        '<input name="t" type="checkbox" value="a" checked/>'
+        + _AFTER
+        + '<input name="t" type="checkbox" value="b"/>'
+        + '<input name="z" value="1"/>',
+        {"t": ["a", "b"]},
+        [("t", "a"), ("after", "x"), ("t", "b"), ("z", "1")],
+    ),
+    (
+        "a checkbox group submits in document order, not the caller's",
+        '<input name="t" type="checkbox" value="a"/>'
+        '<input name="t" type="checkbox" value="b"/>' + _AFTER,
+        {"t": ["b", "a"]},
+        [("t", "a"), ("t", "b"), ("after", "x")],
+    ),
+    (
+        "a value no box carries goes after the rendered fields",
+        '<input name="t" type="checkbox" value="a"/>'
+        '<input name="t" type="checkbox" value="b" checked/>' + _AFTER + _GO,
+        {"t": ["q", "a"], "extra": "e"},
+        [
+            ("t", "a"),
+            ("after", "x"),
+            ("go", "1"),
+            ("t", "q"),
+            ("extra", "e"),
+        ],
+    ),
+    (
+        "each value checks one box",
+        '<input name="t" type="checkbox" value="a"/>'
+        '<input name="t" type="checkbox" value="a"/>' + _AFTER,
+        {"t": "a"},
+        [("t", "a"), ("after", "x")],
+    ),
+    (
+        "an unchecked radio takes its value in place",
+        '<input name="r" type="radio" value="a" checked/>'
+        '<input name="r" type="radio" value="b"/>' + _AFTER,
+        {"r": "b"},
+        [("r", "b"), ("after", "x")],
+    ),
+    (
+        "of two radios given values only the later stays checked",
+        '<input name="r" type="radio" value="a"/>'
+        '<input name="r" type="radio" value="b"/>' + _AFTER,
+        {"r": ["a", "b"]},
+        [("r", "b"), ("after", "x"), ("r", "a")],
+    ),
+    (
+        "leftovers follow their names' places, not the caller's order",
+        '<input name="t" type="checkbox" value="a"/>'
+        + _AFTER
+        + '<input name="d" value="1"/>',
+        {"d": ["2", "3"], "t": ["q"]},
+        [("t", []), ("after", "x"), ("d", "2"), ("t", "q"), ("d", "3")],
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("controls", "data", "expected"),
+    [row[1:] for row in _OVERRIDE_CASES],
+    ids=[row[0] for row in _OVERRIDE_CASES],
+)
+def test_form_overrides_land_where_a_browser_submits_them(
+    controls: str, data: _Overrides, expected: list[tuple[str, Any]]
+):
+    page = _page_from_html(
+        f'<form id="f" action="/x" method="post">{controls}</form>'
+    )
+    form = page.find_form(Selector.XPath("//form[@id='f']"), "f")
+
+    request = form.submit(data=data, step="test")
+
+    assert request.request.data == expected
+
+
+# The parsed fields behind three of the rows above: a group keeps every box,
+# checked or not, a <select> keeps every option, and an input submit's id is
 # recorded so a "#id" submit_selector has something to match.
-def test_find_form_collapses_a_checkbox_group_to_its_checked_boxes():
+def test_find_form_keeps_every_box_of_a_checkbox_group():
     page = _page_from_html(
         '<form id="f" action="/x" method="post">'
         '<input name="court" type="checkbox" value="ca1" checked/>'
@@ -595,10 +718,16 @@ def test_find_form_collapses_a_checkbox_group_to_its_checked_boxes():
     )
     form = page.find_form(Selector.XPath("//form[@id='f']"), "f")
 
-    assert [f.value for f in form.fields if f.name == "court"] == [
-        "ca1",
-        "ca3",
+    assert [
+        (f.value, f.checked) for f in form.fields if f.name == "court"
+    ] == [
+        ("ca1", True),
+        ("ca2", False),
+        ("ca3", True),
     ]
+    field = form.get_field("court")
+    assert field is not None
+    assert field.value == "ca1"
 
 
 def test_find_form_keeps_every_option_of_a_select():

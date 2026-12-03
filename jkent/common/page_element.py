@@ -163,12 +163,18 @@ class FormField:
         name: The field's name attribute. Empty only for a submit/image
             control, which is kept so that an unnamed first submit control
             is still the form's default submitter.
-        field_type: Type of field (input, select, textarea, etc).
+        field_type: Type of field (input, select, textarea, etc). A
+            ``<select multiple>`` is ``"select-multiple"``, with one field
+            per option.
         value: Current/default value.
         options: For select elements, list of option values.
         element_id: The control's ``id`` attribute, when present. Lets
             ``Form.submit`` match a ``#id`` ``submit_selector`` to the activated
             submit button so only that button's name/value is sent.
+        checked: ``False`` for a checkbox or radio rendered unchecked, or an
+            option of a ``<select multiple>`` rendered unselected. It
+            submits nothing, and is kept so that a ``Form.submit`` override
+            can check or select it where it sits.
     """
 
     name: str
@@ -176,6 +182,7 @@ class FormField:
     value: str | None
     options: list[str] | None = None
     element_id: str | None = None
+    checked: bool = True
 
 
 def _has_no_none(items: list[str | None]) -> TypeGuard[list[str]]:
@@ -220,66 +227,188 @@ def _merge_override(
     return resolved
 
 
+#: How a control takes an override's values: ``"value"`` one per control,
+#: in document order; a ``"checkbox"``, a ``"radio"`` and an ``"option"``
+#: of a ``<select multiple>`` by carrying the value.
+_SlotKind = Literal["value", "checkbox", "radio", "option"]
+
+
+@dataclass(frozen=True)
+class _Slot:
+    """One place in a form's submission, in document order.
+
+    Attributes:
+        name: The name it submits under.
+        value: The value it submits, or would submit if checked.
+        kind: How it takes an override's values.
+        checked: Whether it submits as rendered: ``False`` only for a box
+            or option rendered unchecked/unselected.
+    """
+
+    name: str
+    value: str
+    kind: _SlotKind = "value"
+    checked: bool = True
+
+
+def _fill_positions(
+    slots: list[_Slot], members: list[int], values: list[str]
+) -> tuple[list[tuple[int, str]], list[str]]:
+    """Give each submitting control one value, in document order.
+
+    Returns:
+        ``(slot index, value)`` for each value placed, and the values left
+        over.
+    """
+    positions = [i for i in members if slots[i].checked]
+    return list(zip(positions, values)), values[len(positions) :]
+
+
+def _check_boxes(
+    slots: list[_Slot], members: list[int], values: list[str]
+) -> tuple[list[tuple[int, str]], list[str]]:
+    """Check one box per value, the first carrying it in document order.
+
+    Checking a radio unchecks the group's others, so of the radios
+    claimed only the last stays checked. What no checked box submits is
+    left over, in the caller's order.
+
+    Returns:
+        ``(slot index, value)`` for each value placed, and the values left
+        over.
+    """
+    wanted = list(values)
+    claimed: list[int] = []
+    for i in members:
+        if slots[i].value in wanted:
+            wanted.remove(slots[i].value)
+            claimed.append(i)
+    radios = [i for i in claimed if slots[i].kind == "radio"]
+    checked = [
+        i for i in claimed if slots[i].kind != "radio" or i == radios[-1]
+    ]
+    unsent = list(values)
+    for i in checked:
+        unsent.remove(slots[i].value)
+    return [(i, slots[i].value) for i in checked], unsent
+
+
+def _select_options(
+    slots: list[_Slot], members: list[int], values: list[str]
+) -> tuple[list[tuple[int, str]], list[str]]:
+    """Select each distinct value, at the ``<select multiple>``'s position.
+
+    The selected options submit in option order, then a value no option
+    carries, which the browser transport adds to the select as an option.
+
+    Returns:
+        ``(slot index, value)`` for each value placed, and the values left
+        over.
+    """
+    wanted = list(dict.fromkeys(values))
+    selected: list[str] = []
+    for i in members:
+        if slots[i].value in wanted:
+            wanted.remove(slots[i].value)
+            selected.append(slots[i].value)
+    return [(members[0], value) for value in [*selected, *wanted]], []
+
+
 def _merge_overrides(
-    defaults: list[tuple[str, str]],
+    slots: list[_Slot],
     overrides: Mapping[str, str | list[str | None] | FieldResolver],
 ) -> FieldData:
-    """Lay ``Form.submit(data=)`` overrides over the rendered defaults.
+    """Lay ``Form.submit(data=)`` overrides over the rendered form.
 
-    An overridden name's values take its controls' document positions in
-    turn (see :func:`_merge_override` for what the values are): a control
-    past the last value submits nothing, and values past the last control
-    go after the rendered fields, where the browser transport appends them
-    as hidden inputs. A scalar or resolver is one value; an override with no
-    values at all stays as an empty list at the name's first position, so
-    the browser transport still clears the name's rendered controls. A name
-    no control carries is appended after those surplus values.
+    An overridden name's values (see :func:`_merge_override` for what they
+    are) go where a browser submits them once the browser transport has
+    filled the form. A name carried only by checkboxes/radios checks the
+    box carrying each value; one carried by a ``<select multiple>``
+    selects the options carrying them, at the select's position, in option
+    order. Any other name's values take its submitting controls' positions
+    in turn: a control past the last value submits nothing. A scalar is
+    one value. Values left over — past the last control, or carried by no
+    box — go after the rendered fields, where the browser transport
+    appends them as hidden inputs, in the order of their names' first
+    pairs. A name no control carries is appended after those. A name that
+    places no value at all stays as an empty list at its first control,
+    so the browser transport still clears its rendered controls. A
+    resolver is one value, at the name's first submitting control.
 
     Args:
-        defaults: The rendered ``(name, value)`` pairs, in document order.
+        slots: The rendered form's submission places, in document order.
         overrides: The caller's overrides by plain field name.
 
     Returns:
         The merged pairs, in the order the HTTP transport posts them.
     """
-    rendered: dict[str, list[str]] = {}
-    for name, value in defaults:
-        rendered.setdefault(name, []).append(value)
-    replacements: dict[str, list[str | FieldResolver]] = {}
+    members_by_name: dict[str, list[int]] = {}
+    for i, slot in enumerate(slots):
+        members_by_name.setdefault(slot.name, []).append(i)
+    # What each slot submits: its rendered value unless overridden.
+    placed: list[FieldData] = [
+        [(slot.name, slot.value)] if slot.checked else [] for slot in slots
+    ]
+    leftovers: list[tuple[int, FieldData]] = []
+    unrendered: FieldData = []
     for name, override in overrides.items():
-        merged = _merge_override(rendered.get(name), override)
-        replacements[name] = (
-            [*merged] if isinstance(merged, list) else [merged]
-        )
-
-    def placed(name: str, values: list[str | FieldResolver]) -> FieldData:
-        if not values:
-            return [(name, [])]
-        return [(name, value) for value in values]
-
-    out: FieldData = []
-    seen: dict[str, int] = {}
-    # By the name's first position: the order the browser transport visits
-    # names in, and so appends their hidden inputs in.
-    surplus: FieldData = []
-    for name, value in defaults:
-        if name not in replacements:
-            out.append((name, value))
+        members = members_by_name.get(name)
+        if members is None:
+            merged = _merge_override(None, override)
+            if isinstance(merged, list):
+                unrendered.extend(
+                    [(name, value) for value in merged] or [(name, [])]
+                )
+            else:
+                unrendered.append((name, merged))
             continue
-        values = replacements[name]
-        position = seen.get(name, 0)
-        seen[name] = position + 1
-        if position == 0:
-            # An override with no values still marks the name here.
-            out.extend(placed(name, values[:1]))
-            surplus.extend((name, v) for v in values[len(rendered[name]) :])
-        elif position < len(values):
-            out.append((name, values[position]))
-    out.extend(surplus)
-    for name, values in replacements.items():
-        if name not in rendered:
-            out.extend(placed(name, values))
+        rendered = [slots[i].value for i in members if slots[i].checked]
+        merged = _merge_override(rendered or None, override)
+        kinds = {slots[i].kind for i in members}
+        for i in members:
+            placed[i] = []
+        left: list[str] = []
+        if callable(merged):
+            positions = [i for i in members if slots[i].checked] or members
+            placed[positions[0]].append((name, merged))
+        else:
+            values = [*merged] if isinstance(merged, list) else [merged]
+            fill = (
+                _check_boxes
+                if kinds <= {"checkbox", "radio"}
+                else _select_options
+                if kinds == {"option"}
+                else _fill_positions
+            )
+            filled, unsent = fill(slots, members, values)
+            for i, value in filled:
+                placed[i].append((name, value))
+            left = unsent
+        if not any(placed[i] for i in members):
+            placed[members[0]].append((name, []))
+        if left:
+            first = next(i for i in members if placed[i])
+            leftovers.append((first, [(name, value) for value in left]))
+    out: FieldData = [pair for pairs in placed for pair in pairs]
+    for _, pairs in sorted(leftovers, key=lambda entry: entry[0]):
+        out.extend(pairs)
+    out.extend(unrendered)
     return out
+
+
+def _slot_kind(field_type: str) -> _SlotKind:
+    """How a field of ``field_type`` takes an override's values.
+
+    Returns:
+        The slot kind for that field type.
+    """
+    if field_type == "checkbox":
+        return "checkbox"
+    if field_type == "radio":
+        return "radio"
+    if field_type == "select-multiple":
+        return "option"
+    return "value"
 
 
 def _submitter_pairs(field: FormField) -> list[tuple[str, str]]:
@@ -326,16 +455,17 @@ class Form:
     selector: Selector
 
     def get_field(self, name: str) -> FormField | None:
-        """Get a specific field by name.
+        """Get the first field submitting under a name.
 
         Args:
             name: The field name to find.
 
         Returns:
-            The FormField with the matching name, or None if not found.
+            The first checked FormField with the matching name, or None if
+            not found.
         """
         for field in self.fields:
-            if field.name == name:
+            if field.name == name and field.checked:
                 return field
         return None
 
@@ -401,7 +531,11 @@ class Form:
                 and fills repeated same-named controls positionally; a ``None``
                 entry keeps that position's rendered default (it is still
                 submitted, just unchanged), so a caller can override some of a
-                group's controls without restating the rest. A zero-arg async
+                group's controls without restating the rest. A checkbox/radio
+                group instead checks the boxes carrying the values, and a
+                ``<select multiple>`` selects the options carrying them, so
+                each submits in document order, as a browser does. A zero-arg
+                async
                 callable defers the value: the driver awaits it when the
                 yielded request is enqueued (see
                 :meth:`Request.resolve_deferred_fields`), so a scraper can
@@ -423,20 +557,31 @@ class Form:
         # what the via stores.
         submit_string = _normalize_submit_selector(submit_selector)
         activated_submit = self._activated_submit(submit_string)
-        # One pair per submitting control, in document order. A browser
-        # submits only the activated submit control's name/value, not every
-        # submit button in the form.
-        defaults: list[tuple[str, str]] = []
+        # One slot per control, in document order. A browser submits only
+        # the activated submit control's name/value, not every submit button
+        # in the form.
+        slots: list[_Slot] = []
         for field in self.fields:
-            if field.field_type not in ("submit", "image"):
-                defaults.append((field.name, field.value or ""))
-            elif field is activated_submit:
-                defaults.extend(_submitter_pairs(field))
+            if field.field_type in ("submit", "image"):
+                if field is activated_submit:
+                    slots.extend(
+                        _Slot(name, value)
+                        for name, value in _submitter_pairs(field)
+                    )
+                continue
+            slots.append(
+                _Slot(
+                    field.name,
+                    field.value or "",
+                    _slot_kind(field.field_type),
+                    field.checked,
+                )
+            )
         by_name = {
             _normalize_selector_key(key): override
             for key, override in (data or {}).items()
         }
-        field_data = _merge_overrides(defaults, by_name)
+        field_data = _merge_overrides(slots, by_name)
 
         # Create request based on method
         method_enum = (
@@ -1029,14 +1174,14 @@ class PageElement:
             return
 
         # Per HTML spec, unchecked radios/checkboxes contribute nothing to
-        # form submission; omit them so request bodies match real browsers.
-        if (
-            field_type in ("radio", "checkbox")
-            and elem.get_attribute("checked") is None
-        ):
-            return
+        # form submission; they are kept, unchecked, so an override can
+        # check them where they sit.
+        checked = (
+            field_type not in ("radio", "checkbox")
+            or elem.get_attribute("checked") is not None
+        )
 
-        # A checked checkbox/radio without an explicit value submits as "on".
+        # A checkbox/radio without an explicit value submits as "on".
         if field_type in ("checkbox", "radio") and value is None:
             value = "on"
 
@@ -1046,6 +1191,7 @@ class PageElement:
                 field_type=field_type,
                 value=value,
                 element_id=element_id,
+                checked=checked,
             )
         )
 
@@ -1072,14 +1218,16 @@ class PageElement:
 
         if elem.get_attribute("multiple") is not None:
             # A multi-select submits one pair per selected option and nothing
-            # when none are selected (no first-option default).
-            for selected in selected_options:
+            # when none are selected (no first-option default). Every option
+            # is kept, so an override can select it where it sits.
+            for option, option_value in zip(options, option_values):
                 fields.append(
                     FormField(
                         name=name,
-                        field_type="select",
-                        value=self._option_value(selected),
+                        field_type="select-multiple",
+                        value=option_value,
                         options=option_values,
+                        checked=option.get_attribute("selected") is not None,
                     )
                 )
             return

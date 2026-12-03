@@ -640,8 +640,9 @@ def _group_override(draw: DrawFn, group: Control) -> str | tuple[str, ...]:
     """An override for *group*: what ``Form.submit(data=)`` would carry.
 
     A checkbox group takes any subset of its options (``()`` unchecks all)
-    as a list, or a lone value as a scalar; a radio group takes one value.
-    Either may carry a value no box has, which only a hidden input submits.
+    as a list in any order, or a lone value as a scalar; a radio group takes
+    one value. Either may carry a value no box has, which only a hidden
+    input submits.
     """
     unmatched = draw(_TOKEN.filter(lambda t: t not in group.options))
     if group.kind == RADIOS:
@@ -649,6 +650,7 @@ def _group_override(draw: DrawFn, group: Control) -> str | tuple[str, ...]:
     wanted = _subset(draw, group.options)
     if draw(st.booleans()):
         wanted = (*wanted, unmatched)
+    wanted = tuple(draw(st.permutations(wanted)))
     if len(wanted) == 1 and draw(st.booleans()):
         return wanted[0]
     return wanted
@@ -661,9 +663,8 @@ def group_override_cases(draw: DrawFn) -> FormCase:
     Each group renders its own checked state, then an override says what it
     must submit instead. The browser transports must uncheck the boxes the
     override dropped and inject a hidden input for a value no box carries,
-    so they submit what the HTTP transport posts. Unordered: a group with
-    nothing rendered checked has no default key, so ``Form.submit`` appends
-    its override after the rendered fields, as it does for an extra.
+    so they submit what the HTTP transport posts. The groups sit among
+    other fields, so a value submitted anywhere but at its box shows.
     """
     controls, idx = _plain_controls(draw, (TEXT, HIDDEN), 0, 0, 2)
     overrides: list[tuple[str, str | tuple[str, ...]]] = []
@@ -674,6 +675,7 @@ def group_override_cases(draw: DrawFn) -> FormCase:
         controls.append(group)
         overrides.append((group.name, _group_override(draw, group)))
         idx += 1
+    controls = list(draw(st.permutations(controls)))
     controls.append(_single_submit(draw, idx))
     return FormCase(
         method="POST",
@@ -684,14 +686,15 @@ def group_override_cases(draw: DrawFn) -> FormCase:
 
 def _select_override(draw: DrawFn, select: Control) -> str | tuple[str, ...]:
     """An override for *select*: one value, or for a multi-select any subset
-    of its options (``()`` deselects all) as a list or a lone scalar. Either
-    may carry a value no option has."""
+    of its options (``()`` deselects all) as a list in any order or a lone
+    scalar. Either may carry a value no option has."""
     unmatched = draw(_TOKEN.filter(lambda t: t not in select.options))
     if select.kind == SELECT:
         return draw(st.sampled_from([*select.options, unmatched]))
     wanted = _subset(draw, select.options)
     if draw(st.booleans()):
         wanted = (*wanted, unmatched)
+    wanted = tuple(draw(st.permutations(wanted)))
     if len(wanted) == 1 and draw(st.booleans()):
         return wanted[0]
     return wanted
@@ -704,9 +707,8 @@ def select_override_cases(draw: DrawFn) -> FormCase:
     Each transport must submit exactly the override. A value no option
     carries is posted as-is by the HTTP transport, so the browser
     transports inject an ``<option>`` for it; the oracle renders that
-    option for real. Unordered for the same reason as
-    :func:`group_override_cases` (a multi-select with nothing selected has
-    no default key).
+    option for real. The selects sit among other fields, as in
+    :func:`group_override_cases`.
     """
     controls, idx = _plain_controls(draw, (TEXT, HIDDEN), 0, 0, 2)
     overrides: list[tuple[str, str | tuple[str, ...]]] = []
@@ -717,6 +719,7 @@ def select_override_cases(draw: DrawFn) -> FormCase:
         controls.append(select)
         overrides.append((select.name, _select_override(draw, select)))
         idx += 1
+    controls = list(draw(st.permutations(controls)))
     controls.append(_single_submit(draw, idx))
     return FormCase(
         method="POST",
