@@ -25,6 +25,8 @@ single behaviour:
   *non-first* one activated.
 * :func:`buttonless_cases` — POST forms with no submit control at all,
   submitted with no ``submit_selector``.
+* :func:`postback_cases` — ASP.NET postbacks: ``__EVENTTARGET`` set through
+  ``data=`` in a form with submit controls, and no ``submit_selector``.
 * :func:`default_submitter_cases` — POST forms with two or three submit
   controls, the first unnamed, and no ``submit_selector``: the first in
   document order submits, contributing no pair (or bare ``x``/``y``).
@@ -680,6 +682,38 @@ def buttonless_cases(draw: DrawFn) -> FormCase:
         method=draw(st.sampled_from(["GET", "POST"])),
         controls=tuple(controls),
         explicit_submitter=False,
+    )
+
+
+@st.composite
+def postback_cases(draw: DrawFn) -> FormCase:
+    """An ASP.NET postback from a form that has submit controls.
+
+    ``__doPostBack`` sets ``__EVENTTARGET`` and calls ``form.submit()``,
+    which sends no submitter: a server that sees a submit control's name
+    takes it for the clicked button and ignores ``__EVENTTARGET``. The
+    scraper sets the target through ``data=``, with no ``submit_selector``.
+    """
+    controls, idx = _plain_controls(draw, _INPUT_KINDS, 0, 0, 3)
+    for name in ("__EVENTTARGET", "__EVENTARGUMENT"):
+        controls.append(Control(kind=HIDDEN, name=name, elem_id=f"c{idx}"))
+        idx += 1
+    for _ in range(draw(st.integers(min_value=1, max_value=3))):
+        controls.append(
+            _styled_submit(
+                draw,
+                idx,
+                name=draw(st.sampled_from(["btn", "act", ""])),
+                activated=False,
+            )
+        )
+        idx += 1
+    return FormCase(
+        method="POST",
+        controls=tuple(draw(st.permutations(controls))),
+        scalar_overrides=(("__EVENTTARGET", draw(_TOKEN)),),
+        explicit_submitter=False,
+        postback=True,
     )
 
 

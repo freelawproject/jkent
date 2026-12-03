@@ -273,7 +273,14 @@ class Harness:
             for selector, values in case.native_selects():
                 await page.select_option(selector, values)
             async with page.expect_navigation():
-                if not case.has_submit:
+                if case.postback:
+                    # What ``__doPostBack`` ends in, once it has set
+                    # ``__EVENTTARGET``: no submitter at all.
+                    await page.eval_on_selector(
+                        f"#{case.FORM_ID}",
+                        "(form) => HTMLFormElement.prototype.submit.call(form)",
+                    )
+                elif not case.has_submit:
                     # Nothing to click: submit the form itself, as a
                     # script does.
                     await page.eval_on_selector(
