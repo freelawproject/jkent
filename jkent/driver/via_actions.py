@@ -161,15 +161,15 @@ _POST_BACK = "(form) => HTMLFormElement.prototype.submit.call(form)"
 
 #: The form's first submit control, as ``Form.submit`` picks one when no
 #: ``submit_selector`` is given: a ``<button>`` with no ``type`` is a submit
-#: button, and an ``<input type=image>`` submits too. A ``disabled``
-#: attribute rules a control out, as it does in ``find_form``; ``:disabled``
-#: would also rule out a control in a disabled ``<fieldset>``, which
-#: ``find_form`` keeps.
+#: button, and an ``<input type=image>`` submits too. ``:disabled`` rules a
+#: control out, as ``find_form`` does: its own ``disabled`` attribute, or a
+#: disabled ``<fieldset>`` it sits in outside that fieldset's first
+#: ``<legend>``.
 _DEFAULT_SUBMITTER = (
-    "button:not([type]):not([disabled]), "
-    "button[type=submit]:not([disabled]), "
-    "input[type=submit]:not([disabled]), "
-    "input[type=image]:not([disabled])"
+    "button:not([type]):not(:disabled), "
+    "button[type=submit]:not(:disabled), "
+    "input[type=submit]:not(:disabled), "
+    "input[type=image]:not(:disabled)"
 )
 
 
@@ -581,11 +581,11 @@ def _named(name: str) -> str:
 
 
 def _enabled(name: str) -> str:
-    """The ``name=`` controls ``find_form`` collects: no ``disabled`` attribute.
+    """The ``name=`` controls ``find_form`` collects: none ``:disabled``.
 
     A disabled control never submits, so ``Form.submit`` gives it no
-    position among a name's values. The attribute, not ``:disabled``: a
-    control in a disabled ``<fieldset>`` is one ``find_form`` keeps.
+    position among a name's values. ``:disabled`` is the browser's own
+    rule, a disabled ``<fieldset>`` included, which ``find_form`` follows.
 
     Args:
         name: The field name to match.
@@ -593,7 +593,7 @@ def _enabled(name: str) -> str:
     Returns:
         The selector, for ``query_selector_all`` on the form.
     """
-    return f"{_named(name)}:not([disabled])"
+    return f"{_named(name)}:not(:disabled)"
 
 
 _SELECT_VALUES = """(el, values) => {
@@ -634,7 +634,7 @@ _SET_CHECKED_GROUP = """(form, args) => {
     const boxes = Array.from(form.elements).filter(
         (el) => el.name === args.name
             && (el.type === "radio" || el.type === "checkbox")
-            && !el.hasAttribute("disabled")
+            && !el.matches(":disabled")
     );
     const wanted = [...args.values];
     for (const el of boxes) {

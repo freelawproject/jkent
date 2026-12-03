@@ -498,6 +498,37 @@ _FORM_CASES: list[tuple[str, str, Selector | None, list[tuple[str, str]]]] = [
         None,
         [("q", "bees")],
     ),
+    # --- disabled controls ------------------------------------------------
+    (
+        "a disabled control is omitted",
+        _Q + '<input name="d" value="x" disabled/>',
+        None,
+        [("q", "bees")],
+    ),
+    (
+        "a disabled fieldset omits its controls but its first legend's",
+        '<fieldset disabled><legend><input name="a" value="1"/></legend>'
+        '<legend><input name="b" value="2"/></legend>'
+        '<input name="c" value="3"/><select name="s"><option>o</option>'
+        '</select><textarea name="t">x</textarea></fieldset>' + _Q,
+        None,
+        [("a", "1"), ("q", "bees")],
+    ),
+    (
+        "a fieldset's legend exempts nothing from a disabled outer fieldset",
+        "<fieldset disabled><div><fieldset><legend>"
+        '<input name="a" value="1"/></legend></fieldset></div></fieldset>'
+        + _Q,
+        None,
+        [("q", "bees")],
+    ),
+    (
+        "a submit in a disabled fieldset is never the default submitter",
+        _Q + '<fieldset disabled><input type="submit" name="no" value="1"/>'
+        '</fieldset><input type="submit" name="go" value="2"/>',
+        None,
+        [("q", "bees"), ("go", "2")],
+    ),
     # --- submit controls --------------------------------------------------
     (
         # Sending every button at once is a request no browser produces, and

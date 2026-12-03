@@ -26,6 +26,8 @@ failure attributes cleanly):
   pass).
 * :func:`test_disabled_fields_not_submitted` — disabled controls (``find_form``
   skips them).
+* :func:`test_disabled_fieldset_matches_browser` — controls in a
+  ``<fieldset disabled>`` submit nothing, but for its first ``<legend>``'s.
 * :func:`test_hidden_form_matches_browser` — a ``display:none`` form, in the
   DOM but never visible.
 * :func:`test_multiple_submit_buttons` — only the activated submit button's
@@ -93,6 +95,7 @@ from tests.form_conformance.model import (
     SUBMIT,
     TEXT,
     Control,
+    Fieldset,
     FormCase,
 )
 
@@ -466,6 +469,54 @@ def test_disabled_fields_not_submitted(
     transport submits them nor the Playwright fill path tries to type into them.
     """
     _check(harness, case, ordered=False)
+
+
+# A name shared by a control the fieldset disables and one it does not: a
+# positional override's one value goes to the enabled control.
+_FIELDSET_SHARED_NAME = FormCase(
+    method="POST",
+    controls=(
+        Control(kind=TEXT, name="n0", elem_id="c0", value="x"),
+        Control(kind=TEXT, name="d0", elem_id="c1", value="a"),
+        Control(kind=TEXT, name="d0", elem_id="c2", value="b"),
+        Control(
+            kind=SUBMIT, name="s0", elem_id="c3", label="go", activated=True
+        ),
+    ),
+    fieldset=Fieldset(legend=("c0",), body=("c1",)),
+    list_overrides=(("d0", ("p",)),),
+)
+
+# A submit control the fieldset disables, first in the form: the default
+# submitter is the enabled one after it.
+_FIELDSET_DEFAULT_SUBMITTER = FormCase(
+    method="POST",
+    controls=(
+        Control(kind=SUBMIT, name="fs", elem_id="c0", label="no"),
+        Control(kind=TEXT, name="n1", elem_id="c1", value="x"),
+        Control(
+            kind=SUBMIT, name="s0", elem_id="c2", label="go", activated=True
+        ),
+    ),
+    fieldset=Fieldset(body=("c0",)),
+    explicit_submitter=False,
+)
+
+
+@given(case=strat.fieldset_cases())
+@example(case=_FIELDSET_SHARED_NAME)
+@example(case=_FIELDSET_DEFAULT_SUBMITTER)
+@_SETTINGS
+def test_disabled_fieldset_matches_browser(
+    harness: Harness, case: FormCase
+) -> None:
+    """A ``<fieldset disabled>`` disables what it holds, as in a browser.
+
+    No control it disables submits, a submit control among them included,
+    so the default submitter is the first one it leaves enabled. A control
+    in its first ``<legend>`` is exempt and submits as usual.
+    """
+    _check(harness, case, ordered=True)
 
 
 @given(case=strat.hidden_form_cases())
