@@ -675,8 +675,13 @@ class ScrapeRun:
 
             async def complete() -> None:
                 if hooks.on_run_complete is not None:
-                    final_status, _ = self._final_outcome(
-                        status, error, work_left=work_left
+                    # What finalize stored: deciding again would see a
+                    # stop() that landed during finalize_run, and report a
+                    # completed run as interrupted.
+                    final_status = (
+                        self._final_status
+                        if self._final_status is not None
+                        else status
                     )
                     await hooks.on_run_complete(
                         scraper_name, final_status, error

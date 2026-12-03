@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    from jkent.driver.database_engine.sql_manager import FinalRunStatus
     from jkent.driver.handles import NoopHandle
     from jkent.driver.unified_driver.transport import (
         AwaitCondition,
@@ -84,6 +85,46 @@ async def test_run_start_complete_callbacks_fire(tmp_path: Path) -> None:
 
     assert starts == ["TrivialScraper"]
     assert completes == [("TrivialScraper", "completed", None)]
+
+
+async def test_a_stop_during_finalize_reports_what_was_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop() racing finalize_run must not turn COMPLETED into INTERRUPTED.
+
+    The run drained with no stop set, so no work was counted; deciding the
+    outcome again after the stop would read that as work left behind.
+    """
+    completes: list[str] = []
+
+    async def on_run_complete(
+        name: str, status: str, error: Exception | None
+    ) -> None:
+        completes.append(status)
+
+    run = ScrapeRun(
+        TrivialScraper(),
+        tmp_path / "run.db",
+        transport=SpyTransport(),
+        config=RunConfig(rate_limited=False),
+        hooks=RunHooks(on_run_complete=on_run_complete),
+    )
+    await run.open()
+    try:
+        finalize_run = run.db.finalize_run
+
+        async def stop_then_finalize(
+            status: FinalRunStatus, error: str | None
+        ) -> None:
+            run.stop()
+            await finalize_run(status, error)
+
+        monkeypatch.setattr(run.db, "finalize_run", stop_then_finalize)
+        await run.run()
+    finally:
+        await run.aclose()
+
+    assert completes == ["completed"]
 
 
 class _HaltTransport(SpyTransport):
