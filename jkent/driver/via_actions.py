@@ -454,9 +454,11 @@ async def fill_repeated_field(
     A name's positions are the controls ``Form.submit`` counts for it: its
     enabled ``name=`` controls in document order, less the buttons, which
     send nothing unless one is ``submitter``. A ``<select multiple>`` first
-    among them selects all matching options at once, and the name's other
-    controls are withheld; a name carried only by radios/checkboxes
-    is set to exactly ``values``. The fallback assigns each value
+    among them selects all matching options at once: several sharing the
+    name and nothing else each select their share (see
+    :func:`_select_shares`), and otherwise the first takes every value and
+    the name's other controls are withheld; a name carried only by
+    radios/checkboxes is set to exactly ``values``. The fallback assigns each value
     positionally: a lone text/hidden input or ``<select>``, repeated ones,
     and a name mixing boxes with other controls, where only a checked box
     holds a position (an unchecked one submits nothing). Values are
@@ -485,12 +487,18 @@ async def fill_repeated_field(
         return
     first, first_kind = controls[0]
     if first_kind == "select-multiple":
-        # The select submits every value, so the name's other controls
-        # must submit none: left alone, a cleared override still posted a
-        # same-named hidden input's value the HTTP transport does not.
-        await select_values(first, str_values)
-        for element, _ in controls[1:]:
-            await element.evaluate(_WITHHOLD, submitter)
+        selects = [el for el, kind in controls if kind == "select-multiple"]
+        if len(selects) < len(controls):
+            # The select submits every value, so the name's other controls
+            # must submit none: left alone, a cleared override still posted
+            # a same-named hidden input's value the HTTP transport does not.
+            await select_values(first, str_values)
+            for element, _ in controls[1:]:
+                await element.evaluate(_WITHHOLD, submitter)
+            return
+        shares = await _select_shares(selects, str_values)
+        for select, share in zip(selects, shares):
+            await select_values(select, share)
         return
     if all(kind in ("checked", "unchecked") for _, kind in controls):
         await set_checked_group(form, name, str_values)
@@ -515,6 +523,37 @@ async def fill_repeated_field(
     # not, and blanking them would post an empty one.
     for element, _ in controls[len(str_values) :]:
         await element.evaluate(_WITHHOLD, submitter)
+
+
+#: A ``<select>``'s options as ``[value, rendered selected]``.
+_OPTIONS = (
+    "(el) => Array.from(el.options, (o) => [o.value, o.defaultSelected])"
+)
+
+
+async def _select_shares(
+    selects: Sequence[ElementHandle], values: Sequence[str]
+) -> list[list[str]]:
+    """The values each same-named ``<select multiple>`` selects.
+
+    As ``Form.submit`` places them: each value selects one option carrying
+    it, one rendered selected if any is, else the first in document order,
+    and a value no option carries goes to the first select.
+
+    Returns:
+        One list of values per select, in ``selects`` order.
+    """
+    options = [await select.evaluate(_OPTIONS) for select in selects]
+    wanted = list(dict.fromkeys(values))
+    shares: list[list[str]] = [[] for _ in selects]
+    for rendered in (True, False):
+        for share, carried in zip(shares, options):
+            for value, selected in carried:
+                if selected == rendered and value in wanted:
+                    wanted.remove(value)
+                    share.append(value)
+    shares[0].extend(wanted)
+    return shares
 
 
 #: How a ``name=`` element takes a position among its name's values, or
