@@ -1705,7 +1705,8 @@ class PlaywrightTransport(Transport[WorkerPage]):
         """Stage an inline-rendered archive from a captured response.
 
         Prefers the most recent captured file response; skips any whose body is
-        unavailable (e.g. Playwright can't surface it). The bytes go to a temp
+        unavailable (e.g. Playwright can't surface it), but not one that is
+        merely empty. The bytes go to a temp
         file mirroring the one a real Playwright download stages to, so
         ``finish_archiving`` unlinks it exactly like a download.
 
@@ -1714,8 +1715,8 @@ class PlaywrightTransport(Transport[WorkerPage]):
             timeout_s: Deadline for reading the bodies, all of them together.
 
         Returns:
-            The staged stream, or ``None`` when no captured response yields
-            bytes.
+            The staged stream, or ``None`` when no captured response's body
+            could be read.
 
         Raises:
             TimeoutError: If the body reads outlast ``timeout_s``.
@@ -1726,8 +1727,8 @@ class PlaywrightTransport(Transport[WorkerPage]):
                     body = await resp.body()
                 except PlaywrightError:
                     continue
-                if body:
-                    break
+                # An empty body is still the file: a zero-byte export.
+                break
             else:
                 return None
 
