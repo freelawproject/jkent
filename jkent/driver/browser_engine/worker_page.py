@@ -120,9 +120,10 @@ async def serve_cached_parent(
     returns is offered to it first: a :class:`CachedResponse` answers it
     (headers filtered the same way), ``None`` falls back to the page's other
     routes (the resource blocker) and the network. Requests the page makes
-    after ``domcontentloaded`` go to the network. The catch-all route keeps
-    the browser's HTTP cache off for everything (see ``_BLOCKABLE_URL_RE``),
-    but only while staging.
+    after ``domcontentloaded`` go to the network. Like any route, the
+    catch-all leaves the browser's HTTP cache off for the page while it is
+    installed (see ``_BLOCKABLE_URL_RE``); that costs nothing on a page whose
+    resource blocker already has a route.
 
     Takes the parent response as already-decompressed values: the caller owns
     the read, so this stays page-level (the transport reads the run database,
