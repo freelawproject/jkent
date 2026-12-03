@@ -210,15 +210,15 @@ async def prepare_form_submit(
         page: The live page carrying the form.
         via: The form submit to prepare.
         request_url: The request's URL, used only in error messages.
-        timeout_ms: Bound for the wait for the form and for each field
-            fill; ``None`` leaves Playwright's default in place.
+        timeout_ms: Bound for the wait for the form; ``None`` leaves
+            Playwright's default in place.
 
     Returns:
         An awaitable action that submits the filled form.
 
     Raises:
         TransientException: If the form or an explicit ``submit_selector``
-            is missing, or the wait for it or a field fill times out.
+            is missing, or the wait for the form times out.
     """
     # Attached, not visible: a postback/download form is often display:none
     # (or zero-size, holding only hidden inputs), and the HTTP transport
@@ -248,18 +248,7 @@ async def prepare_form_submit(
             submitter, _ = await _first_enabled(form, selector)
         if submitter is not None:
             await submitter.evaluate(_IMAGE_AS_FIELDS)
-    try:
-        await fill_form_fields(
-            form, via.field_data, submitter=submitter, timeout_ms=timeout_ms
-        )
-    except PlaywrightTimeoutError as exc:
-        # A control that never became fillable, not a navigation that never
-        # arrived: label it here, before the caller's navigation handler.
-        raise TransientException(
-            f"Form fill timeout: {via.form_selector} ({request_url})",
-            url=request_url,
-            kind=TransientKind.INTERACTION,
-        ) from exc
+    await fill_form_fields(form, via.field_data, submitter=submitter)
     await form.evaluate("el => el.removeAttribute('target')")
     if by_button:
         if submitter is None:
@@ -390,7 +379,6 @@ async def fill_form_fields(
     field_data: FieldData,
     *,
     submitter: ElementHandle | None = None,
-    timeout_ms: float | None = None,
 ) -> None:
     """Populate form fields by name, each through :func:`fill_repeated_field`.
 
@@ -406,8 +394,6 @@ async def fill_form_fields(
         form: The form element whose fields are populated.
         field_data: The ``(name, value)`` pairs the HTTP transport posts.
         submitter: The control the form will be submitted with, if any.
-        timeout_ms: Bound for each ``select_option``; ``None`` leaves
-            Playwright's default in place.
 
     Raises:
         TypeError: If an unresolved field resolver reaches the browser.
@@ -435,9 +421,7 @@ async def fill_form_fields(
     for name, values in by_name.items():
         if rendered.get(name) == [str(v) for v in values]:
             continue
-        await fill_repeated_field(
-            form, name, values, submitter=submitter, timeout_ms=timeout_ms
-        )
+        await fill_repeated_field(form, name, values, submitter=submitter)
 
 
 #: The form's submission as it stands, ``[name, value]`` in document order.
@@ -464,7 +448,6 @@ async def fill_repeated_field(
     values: Sequence[str],
     *,
     submitter: ElementHandle | None = None,
-    timeout_ms: float | None = None,
 ) -> None:
     """Replay a field's values (one, or a repeated key).
 
@@ -505,7 +488,7 @@ async def fill_repeated_field(
         # The select submits every value, so the name's other controls
         # must submit none: left alone, a cleared override still posted a
         # same-named hidden input's value the HTTP transport does not.
-        await select_values(first, str_values, timeout_ms=timeout_ms)
+        await select_values(first, str_values)
         for element, _ in controls[1:]:
             await element.evaluate(_WITHHOLD, submitter)
         return
@@ -515,13 +498,11 @@ async def fill_repeated_field(
     controls = [(el, kind) for el, kind in controls if kind != "unchecked"]
 
     # Positional. The ``multiple`` check above is what sends a plain
-    # ``<select>`` here: handing the whole list to ``select_option`` raises a
-    # bare PlaywrightError ("Cannot select several options in a non-multiple
-    # select"), which ``execute_via_navigation`` does not map to a transient,
-    # so the request would fail permanently with its retry budget untouched.
+    # ``<select>`` here, one value each: it holds one selected option, so
+    # handing it the whole list would keep only the last value.
     for (element, kind), str_value in zip(controls, str_values):
         if kind == "select":
-            await select_values(element, [str_value], timeout_ms=timeout_ms)
+            await select_values(element, [str_value])
         else:
             await element.evaluate("(el, val) => el.value = val", str_value)
     for str_value in str_values[len(controls) :]:
@@ -615,31 +596,38 @@ def _enabled(name: str) -> str:
     return f"{_named(name)}:not([disabled])"
 
 
-_ADD_MISSING_OPTIONS = """(el, values) => {
-    for (const v of values) {
-        if (!Array.from(el.options).some((o) => o.value === v)) {
-            el.add(new Option(v, v));
+_SELECT_VALUES = """(el, values) => {
+    const wanted = [...values];
+    for (const o of Array.from(el.options)) {
+        const i = o.matches(":disabled") ? -1 : wanted.indexOf(o.value);
+        o.selected = i >= 0;
+        if (i >= 0) {
+            wanted.splice(i, 1);
         }
+    }
+    for (const v of wanted) {
+        el.add(new Option(v, v, false, true));
     }
 }"""
 
 
-async def select_values(
-    select: ElementHandle,
-    values: Sequence[str],
-    *,
-    timeout_ms: float | None = None,
-) -> None:
-    """Select exactly *values* on a ``<select>``.
+async def select_values(select: ElementHandle, values: Sequence[str]) -> None:
+    """Select exactly *values* on a ``<select>``, firing no page events.
 
-    ``field_data`` is what the HTTP transport posts, and it posts a value no
-    option carries as readily as any other. So such a value gets an
-    ``<option>`` appended first, as a name with no rendered control gets a
-    hidden input; ``select_option`` would otherwise wait out its timeout
-    and surface as a transient, retried to budget.
+    Selectedness is set directly, as every other control's value is, not
+    through ``select_option``: its ``input``/``change`` events run the
+    page's handlers mid-fill, and an ASP.NET ``AutoPostBack`` select posts
+    the form from there, before the later fields are filled and before the
+    caller's navigation wait begins. ``field_data`` is already the whole
+    submission, so no handler has anything left to contribute.
+
+    Each value selects one enabled option carrying it. ``field_data`` is
+    what the HTTP transport posts, and it posts a value no such option
+    carries as readily as any other: that value gets a selected
+    ``<option>`` appended, as a name with no rendered control gets a hidden
+    input.
     """
-    await select.evaluate(_ADD_MISSING_OPTIONS, values)
-    await select.select_option(value=values, timeout=timeout_ms)
+    await select.evaluate(_SELECT_VALUES, values)
 
 
 _SET_CHECKED_GROUP = """(form, args) => {
