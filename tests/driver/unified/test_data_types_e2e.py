@@ -159,6 +159,9 @@ async def test_archive_pipeline_downloads_files(
     }
     for case in opinion_cases:
         result = opinions[f"{server_url}/opinions/{case.docket}.pdf"]
+        # The file is fetched from the case's detail page, so the docket the
+        # step reads off its location is the case's own.
+        assert result["docket"] == case.docket
         file_path = Path(result["opinion_file"])
         assert storage_dir in file_path.parents
         content = file_path.read_bytes()
@@ -178,6 +181,7 @@ async def test_archive_pipeline_downloads_files(
         result = oral_arguments[
             f"{server_url}/oral-arguments/{case.docket}.mp3"
         ]
+        assert result["docket"] == case.docket
         file_path = Path(result["oral_argument_file"])
         assert storage_dir in file_path.parents
         content = file_path.read_bytes()
