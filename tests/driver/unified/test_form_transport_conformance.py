@@ -71,6 +71,13 @@ failure attributes cleanly):
   ``data=``: the browser transports select exactly the override, injecting
   an ``<option>`` for a value no option carries. Order-sensitive: the
   values submit at the select, in option order.
+* :func:`test_split_groups_match_browser` — a radio/checkbox group split
+  by other fields: each value submits at its box.
+* :func:`test_split_selects_match_browser` — same-named ``<select
+  multiple>`` elements split by other fields: each submits its own share.
+* :func:`test_deferred_overrides_match_browser` — overrides passed as
+  resolvers: a result lands where the value itself would, a blank
+  ``__EVENTTARGET`` included.
 * :func:`test_wild_names_match_browser` — field names carrying quotes,
   backslashes and brackets, which the fill path looks controls up by.
 
@@ -99,6 +106,7 @@ from tests.form_conformance.model import (
     CHECKBOXES,
     LINK,
     MULTISELECT,
+    RADIOS,
     SUBMIT,
     TEXT,
     Control,
@@ -710,6 +718,115 @@ def test_postback_matches_browser(harness: Harness, case: FormCase) -> None:
     ``form.submit()``; ``Form.submit`` must leave every button out too, or
     an ASP.NET server takes the button for the event and ignores
     ``__EVENTTARGET``.
+    """
+    _check(harness, case, ordered=True)
+
+
+# An unchecked radio, a field, then the checked radio of the same group:
+# overridden with the value it already submits, the group is left alone.
+_SPLIT_RADIOS = FormCase(
+    method="POST",
+    controls=(
+        Control(kind=RADIOS, name="n0", elem_id="c0", options=("a",)),
+        Control(kind=TEXT, name="n1", elem_id="c1", value="x"),
+        Control(
+            kind=RADIOS, name="n0", elem_id="c2", options=("b",), chosen=("b",)
+        ),
+        Control(
+            kind=SUBMIT, name="s0", elem_id="c3", label="go", activated=True
+        ),
+    ),
+    group_overrides=(("n0", "b"),),
+)
+
+
+@given(case=strat.split_group_cases())
+@example(case=_SPLIT_RADIOS)
+@_SETTINGS
+def test_split_groups_match_browser(harness: Harness, case: FormCase) -> None:
+    """A group split by other fields submits each value at its box.
+
+    Order-sensitive: a value is submitted on whichever side of the fields
+    between its box sits.
+    """
+    _check(harness, case, ordered=True)
+
+
+# Two ``<select multiple>`` sharing a name, a field between them, overridden
+# with what they render.
+_SPLIT_SELECTS = FormCase(
+    method="POST",
+    controls=(
+        Control(
+            kind=MULTISELECT,
+            name="n0",
+            elem_id="c0",
+            options=("a",),
+            chosen=("a",),
+        ),
+        Control(kind=TEXT, name="n1", elem_id="c1", value="x"),
+        Control(
+            kind=MULTISELECT,
+            name="n0",
+            elem_id="c2",
+            options=("b",),
+            chosen=("b",),
+        ),
+        Control(
+            kind=SUBMIT, name="s0", elem_id="c3", label="go", activated=True
+        ),
+    ),
+    select_overrides=(("n0", ("a", "b")),),
+)
+
+
+@given(case=strat.split_select_cases())
+@example(case=_SPLIT_SELECTS)
+# Both values moved to the other select.
+@example(
+    case=replace(
+        _SPLIT_SELECTS,
+        controls=(
+            replace(_SPLIT_SELECTS.controls[0], options=("a", "b")),
+            *_SPLIT_SELECTS.controls[1:],
+        ),
+        select_overrides=(("n0", ("b", "z")),),
+    )
+)
+@_SETTINGS
+def test_split_selects_match_browser(harness: Harness, case: FormCase) -> None:
+    """Same-named ``<select multiple>`` each submit the values they take.
+
+    Each takes the override's values its options carry that an earlier one
+    has not, and the first takes what none carries. Order-sensitive: a
+    select's values are submitted where it sits.
+    """
+    _check(harness, case, ordered=True)
+
+
+@given(case=strat.deferred_cases())
+@example(case=replace(_SPLIT_RADIOS, deferred=True))
+@example(case=replace(_SPLIT_SELECTS, deferred=True))
+@example(
+    case=replace(
+        _POSTBACK,
+        controls=(
+            replace(_POSTBACK.controls[0], activated=True),
+            *_POSTBACK.controls[1:],
+        ),
+        scalar_overrides=(("__EVENTTARGET", ""),),
+        postback=False,
+        deferred=True,
+    )
+)
+@_SETTINGS
+def test_deferred_overrides_match_browser(
+    harness: Harness, case: FormCase
+) -> None:
+    """An override a resolver returns submits as the value itself does.
+
+    ``Form.submit`` cannot tell which box, option or submit control a
+    resolver's value takes until it is resolved. Order-sensitive.
     """
     _check(harness, case, ordered=True)
 

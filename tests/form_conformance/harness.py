@@ -196,7 +196,10 @@ class Harness:
         """
         action = f"{self.base_url}/echo"
         rendered = case.rendered_html(action)
-        request = self._build_request(case, rendered)
+        # As the queue does on enqueue: the transports see only values.
+        request = await self._build_request(
+            case, rendered
+        ).resolve_deferred_fields()
 
         oracle = await self._submit_oracle(case, action)
 

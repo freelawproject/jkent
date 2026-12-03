@@ -41,7 +41,7 @@ from dataclasses import dataclass, replace
 from html import escape
 from typing import Literal
 
-from jkent.data_types import Selector
+from jkent.data_types import FieldResolver, FieldValue, Selector
 
 #: Every control kind a generated form can carry.
 Kind = Literal[
@@ -336,6 +336,11 @@ class FormCase:
     # through ``data=`` and no ``submit_selector``, then a bare
     # ``form.submit()``, which sends no submit control's pair.
     postback: bool = False
+    # Pass each ``data=`` override as a resolver returning it, so it reaches
+    # the request through ``Request.resolve_deferred_fields``. A positional
+    # list carrying ``None`` stays as it is: a resolver returns only
+    # strings.
+    deferred: bool = False
 
     FORM_ID = "f"
 
@@ -446,8 +451,13 @@ class FormCase:
         )
         return _page(self._form_open(action) + body + "</form>")
 
-    def _group(self, name: str) -> Control:
-        return next(c for c in self.controls if c.name == name)
+    def _group(self, name: str) -> list[Control]:
+        """The controls of an overridden group or select, in document order.
+
+        A group can be split around other fields, or a ``<select
+        multiple>`` repeated under one name: each is one control here.
+        """
+        return [c for c in self.controls if c.name == name]
 
     def _members(self, name: str) -> list[Control]:
         """Every enabled control sharing ``name``, in document order."""
@@ -507,7 +517,7 @@ class FormCase:
         """
         out: list[tuple[str, str]] = []
         for name, value in self.group_overrides:
-            boxes = list(self._group(name).options)
+            boxes = [o for c in self._group(name) for o in c.options]
             for v in self._wanted(value):
                 if v in boxes:
                     boxes.remove(v)
@@ -515,8 +525,27 @@ class FormCase:
                     out.append((name, v))
         return out
 
-    def overrides(self) -> dict[str | Selector, str | list[str | None]]:
-        """The ``data=`` dict for ``Form.submit`` (fills, overrides, extras)."""
+    def overrides(
+        self,
+    ) -> dict[str | Selector, str | list[str | None] | FieldResolver]:
+        """The ``data=`` dict for ``Form.submit`` (fills, overrides, extras).
+
+        Under :attr:`deferred`, each value a resolver can return is one.
+        """
+        data = self._concrete_overrides()
+        if not self.deferred:
+            return dict(data)
+        return {
+            name: value
+            if isinstance(value, list) and None in value
+            else _resolver(value)
+            for name, value in data.items()
+        }
+
+    def _concrete_overrides(
+        self,
+    ) -> dict[str | Selector, str | list[str | None]]:
+        """The ``data=`` overrides, as the values themselves."""
         data: dict[str | Selector, str | list[str | None]] = {}
         for c in self.controls:
             for name, value in c.override().items():
@@ -554,7 +583,7 @@ class FormCase:
         keeps only its first control, carrying the value (see
         :attr:`scalar_overrides`).
         """
-        overrides = dict(self.select_overrides)
+        overrides = self._select_shares()
         positional = self._positional_select_values()
         unreached = self._unreached_members()
         scalars = dict(self.scalar_overrides)
@@ -567,9 +596,7 @@ class FormCase:
                     continue
                 c = replace(c, value=scalars[c.name], fill=False)
             if c.kind in (SELECT, MULTISELECT):
-                wanted: tuple[str, ...] = ()
-                if c.name in overrides:
-                    wanted = self._wanted(overrides[c.name])
+                wanted = overrides.get(c.elem_id, ())
                 if c.elem_id in positional:
                     wanted = (*wanted, positional[c.elem_id])
                 extra = tuple(v for v in wanted if v not in c.options)
@@ -592,14 +619,38 @@ class FormCase:
             and member.kind in (SELECT, MULTISELECT)
         }
 
+    def _select_shares(self) -> dict[str, tuple[str, ...]]:
+        """``elem_id -> values`` a select override puts on each select.
+
+        Selects sharing a name split the override: each value goes to a
+        select rendering it selected if one does, else to the first whose
+        options carry it, and the first select also takes what no select
+        carries, which it is given options for.
+        """
+        out: dict[str, tuple[str, ...]] = {}
+        for name, value in self.select_overrides:
+            group = self._group(name)
+            left = list(dict.fromkeys(self._wanted(value)))
+            for c in group:
+                out[c.elem_id] = ()
+            for rendered in (True, False):
+                for c in group:
+                    for o in c.options:
+                        if (o in c.chosen) == rendered and o in left:
+                            left.remove(o)
+                            out[c.elem_id] = (*out[c.elem_id], o)
+            first = group[0].elem_id
+            out[first] = (*out[first], *left)
+        return out
+
     def native_selects(self) -> list[tuple[str, list[str]]]:
         """``(selector, values)`` the oracle selects, one per overridden select.
 
         An empty list deselects everything (a multi-select only).
         """
         return [
-            (f"#{self._group(name).elem_id}", list(self._wanted(value)))
-            for name, value in self.select_overrides
+            (f"#{elem_id}", list(values))
+            for elem_id, values in self._select_shares().items()
         ] + [
             (f"#{elem_id}", [value])
             for elem_id, value in self._positional_select_values().items()
@@ -615,13 +666,13 @@ class FormCase:
         """
         out: list[tuple[str, Kind, bool]] = []
         for name, value in self.group_overrides:
-            group = self._group(name)
             wanted = list(self._wanted(value))
-            for j, option in enumerate(group.options):
-                checked = option in wanted
-                if checked:
-                    wanted.remove(option)
-                out.append((f"#{group.elem_id}_{j}", group.kind, checked))
+            for group in self._group(name):
+                for j, option in enumerate(group.options):
+                    checked = option in wanted
+                    if checked:
+                        wanted.remove(option)
+                    out.append((f"#{group.elem_id}_{j}", group.kind, checked))
         return out
 
     def native_fills(self) -> list[tuple[str, str]]:
@@ -644,6 +695,20 @@ class FormCase:
 
 
 # --- helpers --------------------------------------------------------------
+
+
+def _resolver(value: str | list[str | None]) -> FieldResolver:
+    """A resolver returning ``value``, which carries no ``None``."""
+    result: FieldValue = (
+        [v for v in value if v is not None]
+        if isinstance(value, list)
+        else value
+    )
+
+    async def resolve() -> FieldValue:
+        return result
+
+    return resolve
 
 
 def _attr(value: str) -> str:
