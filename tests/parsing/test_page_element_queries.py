@@ -572,6 +572,14 @@ _FORM_CASES: list[tuple[str, str, Selector | None, list[tuple[str, str]]]] = [
         [("q", "bees"), ("clear", "Clear")],
     ),
     (
+        # Deliberately forgiving: the browser transports fail the request
+        # instead.
+        "a submit_selector matching nothing falls back to the first submit",
+        _Q + _TWO_ID_SUBMITS,
+        CSS("#missing"),
+        [("q", "bees"), ("action", "search")],
+    ),
+    (
         "an unresolvable submit_selector falls back to the first submit",
         _Q + _TWO_SUBMITS,
         XPath("(.//input[@type='submit'])[2]"),
