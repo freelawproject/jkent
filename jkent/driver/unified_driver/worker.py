@@ -16,6 +16,7 @@ happens inside the next ``transport.acquire``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import TYPE_CHECKING, ClassVar, Protocol
@@ -364,6 +365,20 @@ class PoolWorker:
                 await self._handle_one(
                     request_id, request, parent_request_id, preresolved
                 )
+            except asyncio.CancelledError:
+                # Hand the row back before the claim is released below: left
+                # in progress, no sibling could claim it, and the pool would
+                # drain around it.
+                try:
+                    await self._queue.release_request(request_id)
+                except Exception:
+                    logger.exception(
+                        "Worker %d could not release cancelled request %d; "
+                        "the next resume will",
+                        self.worker_id,
+                        request_id,
+                    )
+                raise
             finally:
                 # Balance get_next_request's in-flight claim on every exit —
                 # including halt/cancel — so idle siblings never wait on a

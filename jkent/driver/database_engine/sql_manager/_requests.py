@@ -701,6 +701,25 @@ class RequestQueueMixin(SQLManagerBase):
             )
             await session.commit()
 
+    async def release_request(self, request_id: int) -> None:
+        """Move an interrupted request IN_PROGRESS -> PENDING.
+
+        A row some other path already moved (completed, failed or
+        rescheduled before the interruption landed) is left as it is.
+
+        Args:
+            request_id: The database ID of the request.
+        """
+        async with self._write_session() as session:
+            await session.execute(
+                transition_stmt(
+                    RequestStatus.IN_PROGRESS,
+                    RequestStatus.PENDING,
+                    Request.id == request_id,
+                )
+            )
+            await session.commit()
+
     async def count_active_requests(self) -> int:
         """Count the rows in :meth:`RequestStatus.active` (pending + claimed).
 
