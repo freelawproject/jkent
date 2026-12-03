@@ -243,6 +243,8 @@ def test_interrupt_after_the_run_finished_reports_its_status(
         # A bare entry name, not an invocation: fails only once seeding runs.
         '["fetch_page"]',
         '[{"fetch_page": {}}, 1]',
+        # An entry whose arguments are not an object.
+        '[{"fetch_page": 1}]',
         # Not "no params": that would silently seed every no-arg entry.
         "",
         "{}",

@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from pydantic import TypeAdapter, ValidationError
 
 from jkent.driver.database_engine.enums import RunStatus
+from jkent.driver.database_engine.sql_manager import SeedParams
 from jkent.driver.unified_driver import RunBootstrapper, RunConfig, RunHooks
 
 if TYPE_CHECKING:
@@ -69,16 +70,20 @@ def _import_scraper(path: str) -> type[BaseScraper[Any]]:
     return getattr(module, class_name)
 
 
-_SEED_PARAMS = TypeAdapter(list[dict[str, Any]])
+# The stored shape itself, so a bad set is refused before it reaches the
+# run database the run is then pinned to.
+_SEED_PARAMS = TypeAdapter(SeedParams)
 
 
-def _parse_params(raw: str | None, flag: str) -> list[dict[str, Any]] | None:
+def _parse_params(raw: str | None, flag: str) -> SeedParams | None:
     if raw is None:
         return None
     try:
         return _SEED_PARAMS.validate_json(raw)
     except ValidationError as exc:
-        raise SystemExit(f"{flag} must be a JSON list of objects: {exc}")
+        raise SystemExit(
+            f"{flag} must be a JSON list of {{entry: {{arg: value}}}}: {exc}"
+        )
 
 
 async def _run(args: argparse.Namespace, final: dict[str, str]) -> int:
