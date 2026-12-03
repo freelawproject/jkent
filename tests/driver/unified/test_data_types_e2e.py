@@ -116,7 +116,8 @@ async def test_nonnavigating_pipeline_merges_api_data(
 
     for case in CASES:
         result = results_by_docket[case.docket]
-        # HTML-side fields survived the merge.
+        # Every field comes from the API response; the detail page only
+        # supplies the docket for the API URL.
         assert result["case_name"] == case.case_name
         assert result["judge"] == case.judge
         # API-only metadata merged onto the *right* case, not a constant.
