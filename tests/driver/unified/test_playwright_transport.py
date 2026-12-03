@@ -2114,6 +2114,52 @@ async def test_inline_archive_prefers_the_main_frames_file() -> None:
         await t.finish_archiving(stream)
 
 
+async def test_inline_archive_of_an_empty_file_is_staged() -> None:
+    """A file the browser shows inline with no bytes is a file, not a miss."""
+    url = "https://x/export.json"
+    page = _InlinePage(
+        [_InlineResponse(url, "application/json", 200, _InlineFrame(), b"")]
+    )
+    t = PlaywrightTransport(_Scraper())
+
+    stream = await t._await_download_or_inline(
+        page,  # type: ignore[arg-type]
+        _archive_request(url),
+        page.navigate,
+        timeout_ms=1000,
+    )
+
+    assert isinstance(stream, ArchiveStream)
+    try:
+        assert stream.url == url
+        assert b"".join([chunk async for chunk in stream]) == b""
+    finally:
+        await t.finish_archiving(stream)
+
+
+async def test_resolve_archive_saves_an_empty_inline_export(
+    nav_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    serve_routes: ServeRoutes,
+) -> None:
+    """A zero-byte text file the browser renders inline archives as empty."""
+
+    async def export(_request: web.Request) -> web.Response:
+        return web.Response(body=b"", content_type="text/plain")
+
+    url = f"{await serve_routes({'/export.txt': export})}/export.txt"
+    rid = await _insert_request_row(memory_session_factory, url)
+    handle = await nav_transport.acquire(0)
+    stream = await nav_transport.resolve_archive(
+        handle, QueuedRequest(request=_archive_request(url), request_id=rid)
+    )
+    try:
+        assert stream.status_code == 200
+        assert b"".join([chunk async for chunk in stream]) == b""
+    finally:
+        await nav_transport.finish_archiving(stream)
+
+
 # --- Request headers ------------------------------------------------------
 
 
