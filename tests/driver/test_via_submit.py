@@ -304,6 +304,45 @@ class TestSubmitsWhatHttpPosts:
 
         assert browser == http == "q=a&search=Search"
 
+    @pytest.mark.parametrize(
+        ("buttons", "selector", "expected"),
+        [
+            (
+                "<button id='prev' name='prev' value='Prev' disabled"
+                " formaction='/elsewhere'>Prev</button>"
+                "<button name='search' value='Search'>Search</button>",
+                "#prev",
+                "q=a&search=Search",
+            ),
+            (
+                "<button name='go' value='1' disabled"
+                " formaction='/elsewhere'>Go</button>"
+                "<button name='go' value='2'>Go</button>",
+                "[name=go]",
+                "q=a&go=2",
+            ),
+        ],
+        ids=["only a disabled match", "a disabled match first"],
+    )
+    async def test_a_submit_selector_skips_a_disabled_match(
+        self, page: Page, buttons: str, selector: str, expected: str
+    ) -> None:
+        """A disabled control is never the submitter, named or not.
+
+        ``Form.submit`` never sees a disabled control: it takes the first
+        enabled submit control the selector names, else the form's first
+        submit control. Clicking the disabled one instead submits through
+        its ``formaction``, to the wrong place.
+        """
+        http, browser = await self._bodies(
+            page,
+            "<form method='post' action='/target'>"
+            f"<input name='q' value='a'>{buttons}</form>",
+            submit_selector=selector,
+        )
+
+        assert browser == http == expected
+
     async def test_an_override_skips_a_disabled_same_named_control(
         self, page: Page
     ) -> None:
