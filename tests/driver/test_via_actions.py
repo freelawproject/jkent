@@ -116,8 +116,8 @@ async def test_form_wait_uses_the_callers_timeout() -> None:
     """``prepare_form_submit`` bounds its form wait by ``timeout_ms``."""
     form = MagicMock()
     form.evaluate = AsyncMock()
-    form.query_selector = AsyncMock(
-        return_value=MagicMock(evaluate=AsyncMock(return_value=None))
+    form.query_selector_all = AsyncMock(
+        return_value=[MagicMock(evaluate=AsyncMock(return_value=None))]
     )
     page = MagicMock()
     page.wait_for_selector = AsyncMock(return_value=form)

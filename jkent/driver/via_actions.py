@@ -200,6 +200,12 @@ async def prepare_form_submit(
     either, the form's first submit control is the submitter; a form with
     none is submitted through ``requestSubmit()`` with no submitter.
 
+    An explicit ``submit_selector`` picks the first control it matches that
+    is not ``:disabled``, as ``Form.submit`` never sees a disabled control.
+    One that matches only disabled controls is treated as ``Form.submit``
+    treats any selector naming no control it knows: the form's first submit
+    control is the submitter. One that matches nothing at all fails.
+
     Args:
         page: The live page carrying the form.
         via: The form submit to prepare.
@@ -230,11 +236,16 @@ async def prepare_form_submit(
     )
     by_button = bool(via.submit_selector) or not event_target
     selector = via.submit_selector or _DEFAULT_SUBMITTER
+    # Whether a submitter must be found, or the form may go without one.
+    required = bool(via.submit_selector)
     submitter: ElementHandle | None = None
     if by_button:
         # Looked up before the fill, which needs it: the submitter sends its
         # own pair, so it holds a position among its name's values.
-        submitter = await form.query_selector(selector)
+        submitter, matched = await _first_enabled(form, selector)
+        if submitter is None and matched and required:
+            selector, required = _DEFAULT_SUBMITTER, False
+            submitter, _ = await _first_enabled(form, selector)
         if submitter is not None:
             await submitter.evaluate(_IMAGE_AS_FIELDS)
     try:
@@ -253,8 +264,8 @@ async def prepare_form_submit(
     if by_button:
         if submitter is None:
             # The fill may have synthesized the control the selector names.
-            submitter = await form.query_selector(selector)
-        if submitter is None and not via.submit_selector:
+            submitter, _ = await _first_enabled(form, selector)
+        if submitter is None and not required:
             # No submit control at all: the HTTP transport posts the fields
             # alone, as a submit with no submitter does.
             async def submit_alone() -> None:
@@ -281,6 +292,29 @@ async def prepare_form_submit(
         await form.evaluate(_POST_BACK)
 
     return post_back
+
+
+async def _first_enabled(
+    form: ElementHandle, selector: str
+) -> tuple[ElementHandle | None, bool]:
+    """The first element ``selector`` matches in ``form`` that is enabled.
+
+    ``:disabled`` is the browser's own rule: the control's ``disabled``
+    attribute, or a disabled ``<fieldset>`` around it.
+
+    Args:
+        form: The form to search.
+        selector: The Playwright selector to match.
+
+    Returns:
+        That element, or ``None`` when there is none, and whether the
+        selector matched anything at all.
+    """
+    matches = await form.query_selector_all(selector)
+    for element in matches:
+        if not await element.evaluate("(el) => el.matches(':disabled')"):
+            return element, True
+    return None, bool(matches)
 
 
 #: Stand an image submitter's click point in as fields at its place.
