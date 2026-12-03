@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from jkent.common.page_element import Form, FormField
+from jkent.common.via import FormPlaceholder
 from jkent.data_types import (
     FieldResolver,
     FieldValue,
@@ -55,7 +56,8 @@ def _counting_resolver(
 
 
 def test_form_submit_carries_resolver_in_both_payload_and_via():
-    """The same resolver object lands in the HTTP payload and the via."""
+    """The same placeholder, wrapping the resolver, lands in the HTTP
+    payload and the via."""
     resolver, _ = _counting_resolver("solved")
     request = _search_form().submit(
         data={"q": "smith", "captcha": resolver}, step="parse"
@@ -63,8 +65,11 @@ def test_form_submit_carries_resolver_in_both_payload_and_via():
 
     assert isinstance(request.via, ViaFormSubmit)
     assert isinstance(request.request.data, list)
-    assert request.request.data[1] == ("captcha", resolver)
-    assert request.via.field_data[1] == ("captcha", resolver)
+    name, placeholder = request.request.data[1]
+    assert name == "captcha"
+    assert isinstance(placeholder, FormPlaceholder)
+    assert placeholder.resolver is resolver
+    assert request.via.field_data[1] == ("captcha", placeholder)
 
 
 async def test_resolve_substitutes_post_data_and_via():
@@ -229,6 +234,35 @@ async def test_resolve_substitutes_pair_list_payloads(field: str):
         resolved.effective_deduplication_key
         == build("solved").effective_deduplication_key
     )
+
+
+@pytest.mark.parametrize("result", ["abc", ["a", "b"]])
+async def test_hand_built_pairs_keep_every_use_of_a_resolver(
+    result: FieldValue,
+):
+    """A resolver used twice in a hand-built pair list fills both pairs.
+
+    Only ``Form.submit`` lays a resolver over a name's controls; a caller's
+    own pairs are what it supplied, each taking the whole result.
+    """
+    resolver, calls = _counting_resolver(result)
+    request = Request(
+        request=HTTPRequestParams(
+            url="https://example.com/api",
+            method=HttpMethod.POST,
+            data=[("token", resolver), ("row", "1"), ("token", resolver)],
+        ),
+        step="parse",
+    )
+
+    resolved = await request.resolve_deferred_fields()
+
+    assert resolved.request.data == [
+        ("token", result),
+        ("row", "1"),
+        ("token", result),
+    ]
+    assert calls["count"] == 1
 
 
 async def test_no_resolvers_returns_self():

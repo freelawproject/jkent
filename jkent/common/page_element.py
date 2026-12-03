@@ -61,6 +61,7 @@ from jkent.common.via import (
     FieldData,
     FieldResolver,
     FieldValue,
+    FormPlaceholder,
     ViaFormSubmit,
     ViaLink,
 )
@@ -672,8 +673,10 @@ class Form:
         # The engine-prefixed string form: what the transport resolves and
         # what the via stores.
         submit_string = _normalize_submit_selector(submit_selector)
-        by_name = {
-            _normalize_selector_key(key): override
+        by_name: dict[str, str | list[str | None] | FieldResolver] = {
+            _normalize_selector_key(key): (
+                FormPlaceholder(override) if callable(override) else override
+            )
             for key, override in (data or {}).items()
         }
         # An ``__EVENTTARGET`` postback with no ``submit_selector`` is a

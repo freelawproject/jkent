@@ -38,7 +38,12 @@ from jkent.common.decorator_metadata import DEFAULT_PRIORITY, TimeoutType
 from jkent.common.headers import merge_headers
 from jkent.common.incidental import Multiple, Singular
 from jkent.common.response import Response
-from jkent.common.via import FieldValue, ViaFormSubmit, ViaLink
+from jkent.common.via import (
+    FieldValue,
+    FormPlaceholder,
+    ViaFormSubmit,
+    ViaLink,
+)
 from jkent.contracts import ensure
 
 __all__ = [
@@ -450,6 +455,15 @@ def _requote_uri(uri: str) -> str:
     return quote("".join(out), safe=_REQUOTE_SAFE)
 
 
+def _unwrap(value: Any) -> Any:
+    """The resolver a :class:`FormPlaceholder` wraps, else ``value`` itself.
+
+    Returns:
+        What to await for ``value``, or ``value`` when it is no placeholder.
+    """
+    return value.resolver if isinstance(value, FormPlaceholder) else value
+
+
 class SkipDeduplicationCheck(Enum):
     """Sentinel for ``deduplication_key`` that skips the dedup check.
 
@@ -782,13 +796,14 @@ class Request:
         result substituted everywhere — the HTTP and browser transports must
         submit identical data.
 
-        In a pair list a resolver can stand in at several places under one
-        name: each control of a name rendered more than once, then one
-        place for what is left over (see ``Form.submit``). A list result is
-        spread across them, one value per place in order, with the last
+        ``Form.submit`` can stand a resolver in at several places under one
+        name, as a :class:`FormPlaceholder`: each control of a name rendered
+        more than once, then one place for what is left over. A list result
+        is spread across them, one value per place in order, with the last
         place taking the rest; a place left without a value is dropped,
         except the first, which keeps an empty result. A string result
-        takes the first place.
+        takes the first place. A bare resolver in a caller's own pairs is
+        replaced by its whole result wherever it appears.
 
         Returns:
             ``self`` when there is nothing to resolve; otherwise a new
@@ -807,7 +822,7 @@ class Request:
         if isinstance(self.via, ViaFormSubmit):
             values.extend(pair[1] for pair in self.via.field_data)
 
-        pending = {id(value): value for value in values if callable(value)}
+        pending = {id(fn): fn for fn in map(_unwrap, values) if callable(fn)}
         if not pending:
             return self
 
@@ -835,7 +850,10 @@ class Request:
             resolved[key] = value
 
         def concrete(value: Any) -> Any:
-            return resolved[id(value)] if callable(value) else value
+            return resolved[id(_unwrap(value))] if callable(value) else value
+
+        def placed(value: Any) -> bool:
+            return isinstance(value, FormPlaceholder)
 
         def substitute(d: dict[str, Any]) -> dict[str, Any]:
             return {name: concrete(value) for name, value in d.items()}
@@ -844,16 +862,16 @@ class Request:
             # How many places each resolver has under each name, so its
             # last place can take what is left over.
             places = Counter(
-                (name, id(value)) for name, value in pairs if callable(value)
+                (name, id(value)) for name, value in pairs if placed(value)
             )
             seen: Counter[tuple[str, int]] = Counter()
             out: list[tuple[str, Any]] = []
             for name, value in pairs:
-                if not callable(value):
-                    out.append((name, value))
+                if not placed(value):
+                    out.append((name, concrete(value)))
                     continue
                 key = (name, id(value))
-                result = resolved[id(value)]
+                result = resolved[id(value.resolver)]
                 place = seen[key]
                 seen[key] += 1
                 if isinstance(result, str):
