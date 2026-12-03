@@ -65,6 +65,8 @@ failure attributes cleanly):
   overridden via ``data=``: the browser transports uncheck what the override
   dropped and inject a hidden input for a value no box carries.
   Order-sensitive: a checked box submits where it sits.
+* :func:`test_duplicate_value_groups_match_browser` — a checkbox group
+  whose boxes share a value: each value checks one box, in document order.
 * :func:`test_select_overrides_match_browser` — ``<select>`` overrides via
   ``data=``: the browser transports select exactly the override, injecting
   an ``<option>`` for a value no option carries. Order-sensitive: the
@@ -395,6 +397,45 @@ def test_group_overrides_match_browser(
     send any value no box carries as a hidden input. Order-sensitive: a
     checked box submits where it sits, in document order, and only a value
     no box carries goes after the rendered fields.
+    """
+    _check(harness, case, ordered=True)
+
+
+# Two boxes carrying ``a`` around one carrying ``b``: one ``a`` checks the
+# first ``a`` box only.
+_TWIN_BOXES = FormCase(
+    method="POST",
+    controls=(
+        Control(
+            kind=CHECKBOXES,
+            name="n0",
+            elem_id="c0",
+            options=("a", "b", "a"),
+            chosen=("a",),
+        ),
+        Control(kind=TEXT, name="n1", elem_id="c1", value="x"),
+        Control(
+            kind=SUBMIT, name="s0", elem_id="c2", label="go", activated=True
+        ),
+    ),
+    group_overrides=(("n0", ("a",)),),
+)
+
+
+@given(case=strat.duplicate_value_group_cases())
+@example(case=_TWIN_BOXES)
+# Three ``a`` for two boxes: both checked, the third a hidden input.
+@example(case=replace(_TWIN_BOXES, group_overrides=(("n0", ("a", "a", "a")),)))
+@_SETTINGS
+def test_duplicate_value_groups_match_browser(
+    harness: Harness, case: FormCase
+) -> None:
+    """Each value checks one box, in document order.
+
+    In a group whose boxes share a value, ``Form.submit`` checks the first
+    box carrying a value not yet taken, once per time the value is given,
+    and the browser fill path must check the same boxes. Order-sensitive:
+    a checked box submits where it sits.
     """
     _check(harness, case, ordered=True)
 
