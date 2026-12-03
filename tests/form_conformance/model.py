@@ -53,6 +53,7 @@ Kind = Literal[
     "checkboxes",
     "radios",
     "submit",
+    "link",
     "disabled_text",
     "disabled_checkbox",
 ]
@@ -69,6 +70,9 @@ MULTISELECT: Kind = "multiselect"
 CHECKBOXES: Kind = "checkboxes"
 RADIOS: Kind = "radios"
 SUBMIT: Kind = "submit"
+# A link that submits the form from its click handler, as an ASP.NET
+# ``LinkButton`` does: not a submit control, so it sends no pair of its own.
+LINK: Kind = "link"
 # Disabled variants — rendered with a submit-worthy value/checked state, but a
 # browser never submits a disabled control. ``find_form``'s union XPath filters
 # them out; these assert it stays in lockstep with the oracle, which omits
@@ -96,7 +100,8 @@ class Control:
             is encoded in the markup (not via overrides) so it submits in
             document order, matching a browser.
         label: Submit button value.
-        activated: Whether this submit button is the one clicked/submitted.
+        activated: Whether this submit button (or link) is the one
+            clicked/submitted.
         submit_as_input: SUBMIT only — render as ``<input type="submit">``
             instead of ``<button type="submit">``. An input submit only
             captures an id for submit_selector matching if ``find_form``
@@ -181,6 +186,12 @@ class Control:
             return (
                 f'<input id="{i}" type="checkbox" name="{n}" '
                 f'value="{_attr(self.value)}" checked disabled>'
+            )
+        if self.kind == LINK:
+            return (
+                f'<a id="{i}" href="#" onclick="HTMLFormElement.prototype'
+                f".submit.call(this.closest('form')); return false;\">"
+                f"{escape(self.label) or 'go'}</a>"
             )
         if self.kind == SUBMIT:
             if self.submit_as_image:
@@ -331,14 +342,14 @@ class FormCase:
     @property
     def activated_submit(self) -> Control | None:
         for c in self.controls:
-            if c.kind == SUBMIT and c.activated:
+            if c.kind in (SUBMIT, LINK) and c.activated:
                 return c
         return None
 
     @property
     def has_submit(self) -> bool:
-        """Whether the form renders any submit control at all."""
-        return any(c.kind == SUBMIT for c in self.controls)
+        """Whether the form renders anything that submits it when clicked."""
+        return any(c.kind in (SUBMIT, LINK) for c in self.controls)
 
     @property
     def submitter(self) -> Control:

@@ -33,6 +33,8 @@ failure attributes cleanly):
 * :func:`test_multiple_submit_buttons` — only the activated submit button's
   name/value is submitted (``Form.submit`` emits the submit control matched by
   ``submit_selector``).
+* :func:`test_link_submitter_matches_browser` — a ``submit_selector``
+  naming a link sends no submit control's pair.
 * :func:`test_default_submitter_matches_browser` — with no
   ``submit_selector``, the first submit control in document order submits,
   even an unnamed one.
@@ -93,6 +95,7 @@ from tests.form_conformance.echo_server import Canonical, diff_message
 from tests.form_conformance.harness import Harness
 from tests.form_conformance.model import (
     CHECKBOXES,
+    LINK,
     MULTISELECT,
     SUBMIT,
     TEXT,
@@ -555,6 +558,34 @@ def test_multiple_submit_buttons(harness: Harness, case: FormCase) -> None:
     activating a non-first button does not leak the first button's pair.
     """
     _check(harness, case, ordered=False)
+
+
+# A LinkButton after a named submit button: the button must not go.
+_LINK_AFTER_BUTTON = FormCase(
+    method="POST",
+    controls=(
+        Control(kind=TEXT, name="n0", elem_id="c0", value="a"),
+        Control(kind=SUBMIT, name="btn", elem_id="c1", label="go"),
+        Control(
+            kind=LINK, name="", elem_id="c2", label="next", activated=True
+        ),
+    ),
+)
+
+
+@given(case=strat.link_submitter_cases())
+@example(case=_LINK_AFTER_BUTTON)
+@_SETTINGS
+def test_link_submitter_matches_browser(
+    harness: Harness, case: FormCase
+) -> None:
+    """A ``submit_selector`` naming a link sends no submit control's pair.
+
+    The browser transports submit the link's form with no submitter, as
+    the link's own click handler does. ``Form.submit`` must not stand the
+    form's first submit button in for it.
+    """
+    _check(harness, case, ordered=True)
 
 
 # An unnamed submit button before a named one, no ``submit_selector``: the

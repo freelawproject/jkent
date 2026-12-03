@@ -198,6 +198,33 @@ class FormField:
     checked: bool = True
 
 
+@dataclass(frozen=True)
+class ElementAttrs:
+    """The attributes of a form's element a ``submit_selector`` can name.
+
+    Attributes:
+        element_id: Its ``id`` attribute, when present.
+        name: Its ``name`` attribute, when present.
+        value: Its ``value`` attribute, when present.
+    """
+
+    element_id: str | None
+    name: str | None
+    value: str | None
+
+    def matches(self, predicates: list[tuple[str, str]]) -> bool:
+        """Whether every ``(attr, value)`` predicate holds of it.
+
+        Args:
+            predicates: What :func:`_submit_selector_predicates` extracted.
+
+        Returns:
+            Whether the element satisfies all of them.
+        """
+        attrs = {"id": self.element_id, "name": self.name, "value": self.value}
+        return all(attrs.get(attr) == value for attr, value in predicates)
+
+
 def _has_no_none(items: list[str | None]) -> TypeGuard[list[str]]:
     return None not in items
 
@@ -488,12 +515,17 @@ class Form:
         selector: The :class:`Selector` that found this form (for replay by
             Playwright). Its grammar travels with it, so submit() need not
             re-derive it.
+        other_elements: Every enabled element in the form, other than a
+            submit control, that carries an ``id``, ``name`` or ``value``,
+            in document order: what a ``submit_selector`` names when it
+            names no submit control, such as an ASP.NET ``LinkButton``.
     """
 
     action: str
     method: str
     fields: list[FormField]
     selector: Selector
+    other_elements: tuple[ElementAttrs, ...] = ()
 
     def get_field(self, name: str) -> FormField | None:
         """Get the first field submitting under a name.
@@ -520,14 +552,18 @@ class Form:
         ``[name=…]``, ``[value=…]`` in CSS, or the ``[@attr=…]`` XPath form) we
         return the first submit matching every such predicate — the same
         control the Playwright transport's ``form.query_selector`` would click,
-        so a non-first button sends *that* button's name/value. Otherwise — no
-        selector, or one we can't resolve against the parsed fields (positional,
-        class- or structure-based) — we fall back to the first submit control,
+        so a non-first button sends *that* button's name/value. When the
+        predicates match no submit control but do match another element of
+        the form (a link, say), the browser transports submit with no
+        submitter, so there is none. Otherwise — no selector, or one we
+        can't resolve against the parsed fields (positional, class- or
+        structure-based) — we fall back to the first submit control,
         matching a browser's implicit-submission default and the prior behavior.
 
         Returns:
             The activated ``FormField``, or None when the form has no submit
-            control (e.g. a JS/``__EVENTTARGET`` submission).
+            control (e.g. a JS/``__EVENTTARGET`` submission) or
+            ``submit_selector`` names an element that is not one.
         """
         submits = [
             f for f in self.fields if f.field_type in ("submit", "image")
@@ -538,16 +574,13 @@ class Form:
             predicates = _submit_selector_predicates(submit_selector.strip())
             if predicates:
                 for field in submits:
-                    field_attrs = {
-                        "id": field.element_id,
-                        "name": field.name,
-                        "value": field.value,
-                    }
-                    if all(
-                        field_attrs.get(attr) == value
-                        for attr, value in predicates
-                    ):
+                    attrs = ElementAttrs(
+                        field.element_id, field.name, field.value
+                    )
+                    if attrs.matches(predicates):
                         return field
+                if any(e.matches(predicates) for e in self.other_elements):
+                    return None
         return submits[0]
 
     def _slots(self, activated_submit: FormField | None) -> list[_Slot]:
@@ -1195,11 +1228,48 @@ class PageElement:
             else:  # textarea
                 self._collect_textarea(elem, fields)
 
+        # What else a submit_selector could name: any element carrying an
+        # attribute it resolves by, less the disabled controls (they never
+        # submit) and the submit controls, which are fields above.
+        other_elements = tuple(
+            ElementAttrs(
+                elem.get_attribute("id"),
+                elem.get_attribute("name"),
+                elem.get_attribute("value"),
+            )
+            for elem in form_elem.checked_xpath(
+                ".//*[@id or @name or @value]"
+                "[not(self::input or self::button or self::select"
+                f" or self::textarea) or self::*{_ENABLED}]",
+                "other form elements",
+                min_count=0,
+            )
+            if not self._is_submit_control(elem)
+        )
+
         return Form(
             action=action,
             method=method,
             fields=fields,
             selector=selector,
+            other_elements=other_elements,
+        )
+
+    @staticmethod
+    def _is_submit_control(elem: PageElement) -> bool:
+        """Whether ``elem`` is a submit button or an image button.
+
+        Args:
+            elem: The element to test.
+
+        Returns:
+            Whether it submits its form as a submitter.
+        """
+        tag = elem.tag_name()
+        if tag == "button":
+            return (elem.get_attribute("type") or "submit").lower() == "submit"
+        return tag == "input" and (
+            (elem.get_attribute("type") or "").lower() in ("submit", "image")
         )
 
     def _collect_input_or_button(
