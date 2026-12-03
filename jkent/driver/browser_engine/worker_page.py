@@ -331,6 +331,9 @@ class WorkerPage(WorkerHandle):
 
     def clear_request_state(self) -> None:
         """Reset per-request state between navigations."""
+        # The flush stores this list against the request that armed it, so
+        # it must not outlive that request's captures.
+        self.flush_captures = None
         self.incidental_requests.clear()
         self._captures.clear()
         # Cancel any capture tasks that outlived their request so their late
