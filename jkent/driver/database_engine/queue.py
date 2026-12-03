@@ -446,6 +446,13 @@ class RequestQueue:
         """Re-stamp a request's start to now, after the rate-limit gate."""
         await self.db.restamp_request_start(request_id)
 
+    async def release_request(self, request_id: int) -> None:
+        """Return an interrupted claim to pending.
+
+        See :meth:`SQLManager.release_request`.
+        """
+        await self.db.release_request(request_id)
+
     def _deserialize_request(self, row: DequeuedRow) -> Request:
         """Deserialize a dequeued database row to a Request.
 

@@ -26,6 +26,7 @@ from jkent.data_types import (
     Request,
     ScraperConfigError,
 )
+from jkent.driver.database_engine.enums import RequestStatus
 from jkent.driver.database_engine.models import Request as RequestRow
 from jkent.driver.database_engine.sql_manager import SQLManager
 from jkent.driver.unified_driver.persistence import RequestQueue
@@ -112,6 +113,26 @@ async def test_restamp_request_start_moves_started_at(
     assert before is not None and after is not None
     assert before.started_at is not None and after.started_at is not None
     assert after.started_at < before.started_at
+
+
+async def test_release_request_returns_a_claim_to_pending(
+    sql_manager: SQLManager,
+) -> None:
+    """A released claim is claimable again; a finished row stays finished."""
+    queue = RequestQueue(sql_manager)
+    await queue.insert_root_request(_request("https://example.com/a", 1))
+    dequeued = await queue.get_next_request()
+    assert dequeued is not None
+    request_id = dequeued[0]
+
+    await queue.release_request(request_id)
+
+    again = await queue.get_next_request()
+    assert again is not None and again[0] == request_id
+    await sql_manager.mark_request_completed(request_id)
+    await queue.release_request(request_id)
+    row = await get_request_row(sql_manager, request_id)
+    assert row is not None and row.status is RequestStatus.COMPLETED
 
 
 async def test_dequeues_in_ascending_priority_order(

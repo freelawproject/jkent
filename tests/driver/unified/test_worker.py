@@ -1273,6 +1273,55 @@ async def test_preresolved_response_the_classifier_rejects_is_failed() -> None:
     assert breaker.log == []
 
 
+@dataclass
+class _ReleasingQueue(AdapterQueue):
+    released: list[int] = field(default_factory=list)
+
+    async def release_request(self, request_id: int) -> None:
+        self.released.append(request_id)
+
+
+@dataclass
+class _BlockingExecutor:
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def complete_request(self, *_: Any, **__: Any) -> None:
+        self.started.set()
+        await asyncio.Event().wait()
+
+
+async def test_a_cancelled_worker_hands_its_request_back() -> None:
+    """Cancelled mid-request, the row goes back to pending before the claim.
+
+    Left in progress, no sibling could claim it and the pool would drain
+    around it.
+    """
+    queue = _ReleasingQueue()
+    queue.put(1)
+    executor = _BlockingExecutor()
+    worker = PoolWorker(
+        1,
+        _collabs(
+            queue=queue,
+            transport=AdapterTransport(),
+            rate_limiter=NoopRateLimiter(),
+            executor=executor,
+            storage=RecordingStorage(),
+            stop_event=asyncio.Event(),
+            scraper=StubScraper(),
+        ),
+    )
+    task = asyncio.create_task(worker.run())
+    await executor.started.wait()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert queue.released == [1]
+    assert queue.in_flight_count == 0
+
+
 async def test_archive_request_does_not_count_toward_compactor() -> None:
     """An archive request must NOT bump the compactor.
 
