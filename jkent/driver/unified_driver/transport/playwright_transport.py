@@ -925,19 +925,12 @@ class PlaywrightTransport(Transport[WorkerPage]):
             request=request,
         )
 
-        # Await outstanding response-body captures so every incidental row has
-        # its body before we persist. Without this the capture tasks Playwright
-        # fires for the response event may not have finished their body() read,
-        # leaving content_compressed NULL for a row that a downstream
-        # incidental= request then tries to promote.
-        await handle.drain_captures()
-
-        # Persist incidentals against this request's row id — one transaction
-        # for the whole navigation, not one commit per subresource. Always,
-        # even with nothing captured: the batch replaces an earlier attempt's.
-        await self._db.replace_incidental_requests(
-            queued.request_id, list(handle.incidental_requests)
-        )
+        # Persist incidentals against this request's row id, then leave the
+        # same flush on the handle for what the page fetches while the step
+        # waits on it.
+        flush = self._capture_flush(handle, queued.request_id)
+        await flush()
+        handle.flush_captures = flush
 
         if timeout_error is not None:
             # Carry the partial DOM to the worker, which stores it before the
@@ -966,6 +959,49 @@ class PlaywrightTransport(Transport[WorkerPage]):
             url=page_url,
         )
         return response
+
+    def _capture_flush(
+        self, handle: WorkerPage, request_id: int
+    ) -> Callable[[], Awaitable[None]]:
+        """Build the flush that stores ``handle``'s captures as the request's.
+
+        Each call awaits outstanding response-body captures first, so every
+        row has its body before it is stored: without that the capture
+        tasks Playwright fires for the response event may not have finished
+        their body() read, leaving content_compressed NULL for a row that a
+        downstream incidental= request then tries to promote. It then
+        replaces the request's incidentals with everything the page has
+        captured since the resolve began, in one transaction: a capture
+        stored earlier is stored again with whatever it has gained since (a
+        response, a body), never twice. The first call always writes, even
+        with nothing captured, since the batch replaces an earlier attempt's;
+        a later one skips the write when no capture has changed.
+
+        Args:
+            handle: The worker's page handle, whose captures are the
+                request's.
+            request_id: The request's row id.
+
+        Returns:
+            The flush.
+        """
+        db = self._db
+        assert db is not None  # guarded by resolve()
+        stored: list[tuple[int | None, bytes | None]] | None = None
+
+        async def flush() -> None:
+            nonlocal stored
+            await handle.drain_captures()
+            captures = list(handle.incidental_requests)
+            # A capture changes only by being appended, completed (a
+            # response or a failure), or given its body.
+            state = [(c.completed_at_ns, c.content_md5) for c in captures]
+            if state == stored:
+                return
+            await db.replace_incidental_requests(request_id, captures)
+            stored = state
+
+        return flush
 
     async def _stage_parent_tab(
         self,

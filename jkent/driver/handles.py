@@ -11,7 +11,10 @@ both names.
 from __future__ import annotations
 
 import abc
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 
 class WorkerHandle(abc.ABC):
@@ -27,6 +30,13 @@ class WorkerHandle(abc.ABC):
     #: pageless transport (HTTP, replay) simply leaves it ``None`` rather
     #: than the caller probing for the attribute.
     page: Any = None
+
+    #: Store what the page has captured since the transport last stored the
+    #: current request's incidentals, against that same request, so traffic
+    #: the page makes while the step waits on it (autowait) is kept too.
+    #: ``None`` where nothing is captured (HTTP, replay) or nothing has been
+    #: stored for the current request yet.
+    flush_captures: Callable[[], Awaitable[None]] | None = None
 
     @abc.abstractmethod
     async def reset_for_reuse(self) -> None:
