@@ -233,12 +233,6 @@ class PlaywrightEngine(BrowserEngine):
                 if profile.channel:
                     from_profile["channel"] = profile.channel
             explicit["headless"] = self._headless
-            if isinstance(self._proxy, str):
-                explicit["proxy"] = parse_proxy_for_playwright(self._proxy)
-            elif self._proxy is ProxySetting.DIRECT:
-                # Direct means direct: a profile's proxy is dropped too.
-                from_profile.pop("proxy", None)
-                explicit.update(self._direct_connection(from_profile))
         if context:
             default.update(_CONTEXT_DEFAULTS)
             if profile is not None:
@@ -249,6 +243,16 @@ class PlaywrightEngine(BrowserEngine):
                 locale=self._locale,
                 timezone_id=self._timezone_id,
             )
+        if self._proxy is not ProxySetting.ENVIRONMENT:
+            # An explicit choice drops the profile's proxy from either half:
+            # a context proxy would otherwise beat the browser's own. The
+            # choice itself is a launch option, which the context inherits.
+            from_profile.pop("proxy", None)
+            if launch:
+                if isinstance(self._proxy, str):
+                    explicit["proxy"] = parse_proxy_for_playwright(self._proxy)
+                else:
+                    explicit.update(self._direct_connection(from_profile))
         return layer_options(
             default=default, profile=from_profile, explicit=explicit
         )

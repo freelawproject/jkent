@@ -632,6 +632,51 @@ class TestProxySettings:
         with pytest.raises(ValueError, match="webkit"):
             await engine._open_context()
 
+    async def test_explicit_proxy_beats_a_profile_context_proxy(self) -> None:
+        engine, fake = _playwright_engine(
+            browser_profile=_profile(
+                context_options={"proxy": {"server": "http://profile-proxy:1"}}
+            ),
+            proxy=_PROXY,
+        )
+        await engine._open_context()
+        assert _launched(fake.firefox)["proxy"] == _PROXY_DICT
+        context_kwargs = fake.firefox.browser.context_kwargs
+        assert context_kwargs is not None
+        # Left out, so the context uses the browser's: the explicit one.
+        assert "proxy" not in context_kwargs
+
+    @pytest.mark.parametrize("persistent", [False, True])
+    async def test_direct_drops_a_profile_context_proxy(
+        self, root: Path, persistent: bool
+    ) -> None:
+        engine, fake = _playwright_engine(
+            browser_profile=_profile(
+                persistent_context=persistent,
+                context_options={
+                    "proxy": {"server": "http://profile-proxy:1"}
+                },
+            ),
+            proxy=ProxySetting.DIRECT,
+            user_data_root=root,
+        )
+        await engine._open_context()
+        assert "proxy" not in _launched(fake.firefox)
+        if not persistent:
+            context_kwargs = fake.firefox.browser.context_kwargs
+            assert context_kwargs is not None
+            assert "proxy" not in context_kwargs
+
+    async def test_environment_keeps_a_profile_context_proxy(self) -> None:
+        profile_proxy = {"server": "http://profile-proxy:1"}
+        engine, fake = _playwright_engine(
+            browser_profile=_profile(context_options={"proxy": profile_proxy}),
+        )
+        await engine._open_context()
+        context_kwargs = fake.firefox.browser.context_kwargs
+        assert context_kwargs is not None
+        assert context_kwargs["proxy"] == profile_proxy
+
     @pytest.mark.parametrize("browser_type", ["chromium", "firefox"])
     async def test_environment_passes_no_proxy_option(
         self, browser_type: str
