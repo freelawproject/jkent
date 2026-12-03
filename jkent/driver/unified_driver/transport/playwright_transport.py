@@ -1068,10 +1068,11 @@ class PlaywrightTransport(Transport[WorkerPage]):
         sent the same body: then they were one request whose body varies
         from load to load (a nonce, a timestamp), and this is it again.
         Captures that sent different bodies were different requests, and
-        which of them this one is cannot be told. No match (no capture, only
-        failed or bodyless ones, or no telling which) is ``None``: the
-        network. The rows are read here, once per staging; a body only when
-        it is served.
+        which of them this one is cannot be told. A capture answers once, so
+        a request the parent made twice replays its answers in order. No
+        match (no capture, only failed or bodyless ones, all already used, or
+        no telling which) is ``None``: the network. The rows are read here,
+        once per staging; a body only when it is served.
 
         Args:
             parent_request_id: The parent whose captures answer.
@@ -1081,7 +1082,8 @@ class PlaywrightTransport(Transport[WorkerPage]):
         """
         db = self._db
         assert db is not None
-        # (capture id, status, storage id) by (method, URL), capture order.
+        # (capture id, status, storage id) by (method, URL), capture order;
+        # a match is removed when it answers.
         candidates: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
         for rec in await db.get_incidental_requests(parent_request_id):
             if rec.storage_id is not None and rec.status_code is not None:
@@ -1101,6 +1103,7 @@ class PlaywrightTransport(Transport[WorkerPage]):
                 if len({sent.get(m[0]) for m in matches}) > 1:
                     return None
                 match = matches[0]
+            matches.remove(match)
             _, status, storage_id = match
             storage = (
                 await db.get_incidental_request_storages([storage_id])
