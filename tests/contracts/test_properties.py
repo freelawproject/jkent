@@ -199,13 +199,7 @@ _query_pairs = st.lists(
 
 
 @given(
-    base_url=st.sampled_from(
-        [
-            "http://example.com/x",
-            "http://example.com/x?page=2",
-            "http://example.com/a%20b/?q=a%26b",
-        ]
-    ),
+    base_url=st.sampled_from(properties.QUERY_BASE_URLS),
     pairs=_query_pairs,
 )
 @example(base_url="http://example.com/x", pairs=[("x", "1")])
@@ -268,12 +262,13 @@ _offsets = st.integers(-1439, 1439).map(
     lambda minutes: timezone(timedelta(minutes=minutes))
 )
 _aware = st.datetimes(
-    min_value=datetime(1900, 1, 1),
-    max_value=datetime(2100, 1, 1),
+    min_value=properties.EARLIEST_TIMESTAMP,
+    max_value=properties.LATEST_TIMESTAMP,
     timezones=_offsets,
 )
 _naive = st.datetimes(
-    min_value=datetime(1900, 1, 1), max_value=datetime(2100, 1, 1)
+    min_value=properties.EARLIEST_TIMESTAMP,
+    max_value=properties.LATEST_TIMESTAMP,
 )
 _T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -308,6 +303,54 @@ def test_utc_datetime_round_trips(value: datetime):
 @example(datetime(2026, 1, 1))
 def test_utc_datetime_rejects_naive(value: datetime):
     properties.utc_datetime_rejects_naive(value)
+
+
+# --- inputs outside a property -----------------------------------------------
+
+_EAST = timezone(timedelta(hours=5))
+
+
+@pytest.mark.parametrize(
+    ("prop", "args"),
+    [
+        (
+            properties.httpx_client_pool_keys_on_lane_and_verify,
+            ([("x", "nope")],),
+        ),
+        (
+            properties.dedup_key_ignores_query_spelling,
+            ("http://example.com/x#f", [("a", "1")]),
+        ),
+        (properties.rate_limit_table_codes_round_trip, ([""],)),
+        (
+            properties.rate_limit_table_codes_round_trip,
+            ([DEFAULT_RATE_LIMIT],),
+        ),
+        (properties.rate_limit_table_rejects_foreign_values, ([""], 0, "x")),
+        (
+            properties.timestamp_text_orders_chronologically,
+            (datetime(2026, 1, 1), _T0, True, True),
+        ),
+        (
+            properties.timestamp_text_orders_chronologically,
+            (_T0, datetime(1, 1, 1, tzinfo=_EAST), True, True),
+        ),
+        (properties.utc_datetime_round_trips, (datetime(2026, 1, 1),)),
+        (
+            properties.utc_datetime_round_trips,
+            (datetime(1, 1, 1, tzinfo=_EAST),),
+        ),
+        (properties.utc_datetime_rejects_naive, (_T0,)),
+    ],
+)
+def test_properties_refuse_inputs_outside_them(
+    prop: Any, args: tuple[Any, ...]
+):
+    # CrossHair calls the properties directly, with whatever the annotations
+    # admit; an input the bridge above never draws must be refused as a
+    # precondition, not reported as a counterexample.
+    with pytest.raises(icontract.ViolationError):
+        prop(*args)
 
 
 # --- requests row round-trip ------------------------------------------------

@@ -424,6 +424,14 @@ class _RecordingTransport(HttpxTransport):
         return client
 
 
+@icontract.require(
+    lambda pairs: all(  # pyrefly: ignore[implicit-any-lambda]
+        verify in CA_DIR_NAMES
+        for _, verify in pairs
+        if isinstance(verify, str)
+    ),
+    "a str verify is one of CA_DIR_NAMES",
+)
 @icontract.ensure(
     lambda result: all(  # pyrefly: ignore[implicit-any-lambda]
         (pair_a == pair_b) == (id_a == id_b)
@@ -620,6 +628,20 @@ def dedup_key_pair_list_keeps_order_and_duplicates(
     }
 
 
+#: The base URLs :func:`dedup_key_ignores_query_spelling` appends a query
+#: to: none, one, and one with escapes. A fragment, or a bare trailing
+#: ``?``, would put the appended text somewhere other than the query.
+QUERY_BASE_URLS: tuple[str, ...] = (
+    "http://example.com/x",
+    "http://example.com/x?page=2",
+    "http://example.com/a%20b/?q=a%26b",
+)
+
+
+@icontract.require(
+    lambda base_url: base_url in QUERY_BASE_URLS,  # pyrefly: ignore[implicit-any-lambda]
+    "base_url is one of QUERY_BASE_URLS",
+)
 @icontract.ensure(
     lambda result: (  # pyrefly: ignore[implicit-any-lambda]
         result[0] == result[1]
@@ -690,6 +712,17 @@ def _table_for(names: list[str]) -> RateLimitTable:
     return RateLimitTable.for_scraper(StandIn)
 
 
+def _declarable(names: list[str]) -> bool:
+    """Whether a scraper may declare every one of *names* as a lane."""
+    return all(
+        name and name not in RESERVED_RATE_LIMIT_NAMES for name in names
+    )
+
+
+@icontract.require(
+    lambda names: _declarable(names),  # pyrefly: ignore[implicit-any-lambda]
+    "every name is a lane a scraper may declare",
+)
 @icontract.ensure(
     lambda result: (  # pyrefly: ignore[implicit-any-lambda]
         result["decoded"] == result["names_or_none"]
@@ -738,6 +771,10 @@ def rate_limit_table_codes_round_trip(names: list[str]) -> dict[str, object]:
     }
 
 
+@icontract.require(
+    lambda names: _declarable(names),  # pyrefly: ignore[implicit-any-lambda]
+    "every name is a lane a scraper may declare",
+)
 @icontract.ensure(
     lambda result: (  # pyrefly: ignore[implicit-any-lambda]
         result[0] == result[1]
@@ -841,6 +878,21 @@ _SQLITE = _sqlite_dialect.dialect()
 # through, with the SQLite DATETIME string format underneath.
 _UTC_DATETIME = UtcDateTime().dialect_impl(_SQLITE)
 
+#: The wall-clock span the timestamp properties cover. Far enough from
+#: ``datetime.min``/``max`` that converting to UTC cannot overflow.
+EARLIEST_TIMESTAMP = datetime(1900, 1, 1)
+LATEST_TIMESTAMP = datetime(2100, 1, 1)
+
+
+def _storable(value: datetime) -> bool:
+    """Whether *value* is an aware datetime inside the covered span."""
+    return (
+        value.utcoffset() is not None
+        and EARLIEST_TIMESTAMP
+        <= value.replace(tzinfo=None)
+        <= LATEST_TIMESTAMP
+    )
+
 
 def _python_timestamp_text(value: datetime) -> str:
     """The text a Python-written aware datetime lands in the column as.
@@ -874,6 +926,10 @@ def _sqlite_timestamp_text(value: datetime) -> str:
         ).fetchone()[0]
 
 
+@icontract.require(
+    lambda a, b: _storable(a) and _storable(b),  # pyrefly: ignore[implicit-any-lambda]
+    "both instants are aware and inside the covered span",
+)
 @icontract.ensure(
     lambda result: (  # pyrefly: ignore[implicit-any-lambda]
         result["earlier_text"] <= result["later_text"]
@@ -931,6 +987,10 @@ def _floor_millis(value: datetime) -> datetime:
     return utc.replace(microsecond=utc.microsecond // 1000 * 1000)
 
 
+@icontract.require(
+    lambda value: _storable(value),  # pyrefly: ignore[implicit-any-lambda]
+    "the instant is aware and inside the covered span",
+)
 @icontract.ensure(
     lambda result: (  # pyrefly: ignore[implicit-any-lambda]
         result[0] == result[1]
@@ -958,6 +1018,10 @@ def utc_datetime_round_trips(value: datetime) -> tuple[datetime, datetime]:
     return (restored, _floor_millis(value))
 
 
+@icontract.require(
+    lambda value: value.utcoffset() is None,  # pyrefly: ignore[implicit-any-lambda]
+    "the datetime is naive",
+)
 @icontract.ensure(
     lambda result: (  # pyrefly: ignore[implicit-any-lambda]
         result is True
