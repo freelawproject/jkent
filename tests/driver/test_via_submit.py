@@ -13,7 +13,6 @@ to a transient, burning the request with its retry budget untouched.
 
 from __future__ import annotations
 
-import time
 from collections.abc import AsyncIterator, Mapping
 from typing import Any, cast
 from urllib.parse import urlencode
@@ -23,7 +22,7 @@ import pytest
 import pytest_asyncio
 from playwright.async_api import ElementHandle, Page, Route, async_playwright
 
-from jkent.common.exceptions import TransientException, TransientKind
+from jkent.common.exceptions import TransientException
 from jkent.common.page_element import PageElement
 from jkent.common.selectors import Selector
 from jkent.common.via import FieldData, ViaFormSubmit
@@ -606,6 +605,61 @@ class TestSubmitsWhatHttpPosts:
 
         assert browser == http == expected
 
+    async def test_an_autopostback_select_does_not_submit_mid_fill(
+        self, page: Page
+    ) -> None:
+        """Filling a select fires none of the page's event handlers.
+
+        An ASP.NET ``AutoPostBack`` select posts back on ``change``. Filled
+        through ``select_option``, it posted the form there, mid-fill, with
+        the later overrides not yet applied and before the navigation wait
+        began.
+        """
+        http, browser = await self._bodies(
+            page,
+            "<script>function __doPostBack(t) {"
+            " const f = document.forms[0];"
+            " f.__EVENTTARGET.value = t; f.submit(); }</script>"
+            "<form method='post' action='/target'>"
+            "<input type='hidden' name='__EVENTTARGET' value=''>"
+            "<select name='s' onchange=\"__doPostBack('s')\">"
+            "<option value='a' selected>a</option>"
+            "<option value='b'>b</option></select>"
+            "<input name='q' value='old'>"
+            "<button name='go' value='1'>Go</button></form>",
+            {"s": "b", "q": "new"},
+        )
+
+        assert browser == http == "__EVENTTARGET=&s=b&q=new&go=1"
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            "<option value='a'>a</option><option value='b' disabled>b</option>",
+            "<option value='a'>a</option>"
+            "<optgroup disabled><option value='b'>b</option></optgroup>",
+        ],
+        ids=["disabled option", "disabled optgroup"],
+    )
+    async def test_an_override_naming_a_disabled_option(
+        self, page: Page, options: str
+    ) -> None:
+        """A disabled option never submits, so it cannot carry the value.
+
+        ``select_option`` waited on it to the request's timeout, and a
+        selected disabled option posts nothing; the value goes as an option
+        of its own, as one no option carries does.
+        """
+        http, browser = await self._bodies(
+            page,
+            "<form method='post' action='/target'>"
+            f"<select name='s'>{options}</select>"
+            "<button name='go' value='1'>Go</button></form>",
+            {"s": "b"},
+        )
+
+        assert browser == http == "s=b&go=1"
+
 
 #: Each forwarded call: method name, positional and keyword arguments.
 _Calls = list[tuple[str, tuple[Any, ...], dict[str, Any]]]
@@ -712,37 +766,3 @@ class TestFillRoundTrips:
         assert await form.evaluate("(f) => Array.from(new FormData(f))") == [
             list(pair) for pair in self._FIELDS
         ]
-
-
-class TestFillTimeout:
-    """A fill that cannot complete is bounded and labelled an interaction."""
-
-    async def test_a_stuck_select_times_out_as_an_interaction(
-        self, page: Page
-    ) -> None:
-        """``select_option`` waits for the ``<select>`` to be enabled.
-
-        A select in a disabled ``<fieldset>`` carries no ``disabled``
-        attribute of its own, so the fill reaches it and ``select_option``
-        waits on it. The wait must end at the request's ``timeout_ms``, not
-        Playwright's 30 s default, and the transient must say the fill
-        failed: it was not a navigation that never arrived.
-        """
-        await page.set_content(
-            "<form id='f'><fieldset disabled><select name='s'>"
-            "<option value='a'>a</option></select></fieldset>"
-            "<input type='submit' name='go' value='Search'></form>"
-        )
-        via = ViaFormSubmit(
-            form_selector=CSS("form#f"),
-            field_data=[("s", "a"), ("go", "Search")],
-            submit_selector=None,
-            description="search form",
-        )
-
-        started = time.monotonic()
-        with pytest.raises(TransientException) as excinfo:
-            await execute_via_navigation(page, via, URL, timeout_ms=500)
-
-        assert time.monotonic() - started < 10
-        assert excinfo.value.kind is TransientKind.INTERACTION
