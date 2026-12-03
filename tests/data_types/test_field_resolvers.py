@@ -172,6 +172,10 @@ async def test_resolver_result_spreads_like_a_list(
 
 
 _AFTER = '<input name="after" value="x"/>'
+_POSTBACK_FORM = (
+    '<input type="submit" name="go" value="Search"/>'
+    '<input type="hidden" name="__EVENTTARGET" value=""/>' + _AFTER
+)
 
 
 @pytest.mark.parametrize(
@@ -208,6 +212,18 @@ _AFTER = '<input name="after" value="x"/>'
             "s",
             ["z", "b"],
             id="a multi-select takes its values at the select",
+        ),
+        pytest.param(
+            _POSTBACK_FORM,
+            "__EVENTTARGET",
+            "",
+            id="a blank event target submits with the button",
+        ),
+        pytest.param(
+            _POSTBACK_FORM,
+            "__EVENTTARGET",
+            "grid",
+            id="an event target posts back without the button",
         ),
     ],
 )
