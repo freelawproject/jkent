@@ -170,6 +170,97 @@ async def test_mixed_yields_land_after_flush(sql_manager: SQLManager) -> None:
     assert "https://example.com/child" in child_urls
 
 
+# Request kind -> its (nonnavigating, archive) flags.
+_KINDS = {
+    "navigating": (False, False),
+    "nonnavigating": (True, False),
+    "archive": (False, True),
+}
+
+# Per parent kind: its request URL and current_location, the final URL of
+# its response, and the location its children must resolve against. The
+# navigating parent was redirected, so its children take the final URL; the
+# nonnavigating parent was redirected too, but fetching it did not move the
+# location, so its children keep the page it was yielded from.
+_PARENTS = {
+    "navigating": (
+        "https://example.com/old/7",
+        "https://example.com/cases",
+        "https://example.com/cases/7/",
+        "https://example.com/cases/7/",
+    ),
+    "nonnavigating": (
+        "https://example.com/api/cases/9",
+        "https://example.com/cases/9/",
+        "https://example.com/api/v2/cases/9",
+        "https://example.com/cases/9/",
+    ),
+    "archive": (
+        "https://example.com/files/5.pdf",
+        "https://example.com/cases/5/",
+        "https://example.com/files/5.pdf",
+        "https://example.com/cases/5/",
+    ),
+}
+
+
+@pytest.mark.parametrize("child_kind", list(_KINDS))
+@pytest.mark.parametrize("parent_kind", list(_KINDS))
+async def test_children_resolve_against_the_parents_location(
+    sql_manager: SQLManager, parent_kind: str, child_kind: str
+) -> None:
+    """A step's children resolve by the kind of request it parsed.
+
+    A navigating parent moves the location to its response's final URL; a
+    nonnavigating or archive parent leaves it at the parent's own
+    ``current_location``. The child's own kind does not matter.
+    """
+    request_url, parent_location, response_url, expected_location = _PARENTS[
+        parent_kind
+    ]
+    queue = RequestQueue(sql_manager)
+    await queue.insert_root_request(
+        Request(
+            request=HTTPRequestParams(method=HttpMethod.GET, url=request_url),
+            step="parse",
+            current_location=parent_location,
+            nonnavigating=_KINDS[parent_kind][0],
+            archive=_KINDS[parent_kind][1],
+        )
+    )
+    dequeued = await queue.get_next_request()
+    assert dequeued is not None
+    request_id, request, _, _ = dequeued
+    assert isinstance(request, Request)
+    response = Response(
+        request=request,
+        status_code=200,
+        headers={},
+        content=b"",
+        text="",
+        url=response_url,
+    )
+
+    def yields(
+        _response: Response,
+    ) -> Generator[ScraperYield[Any], None, None]:
+        yield Request(
+            request=HTTPRequestParams(
+                method=HttpMethod.GET, url="opinion.pdf"
+            ),
+            step="child",
+            nonnavigating=_KINDS[child_kind][0],
+            archive=_KINDS[child_kind][1],
+        )
+
+    executor = _make_executor(sql_manager, FakeScraper(yields))
+    await executor.complete_request(request_id, response, request, "parse")
+
+    [child] = await fetch_requests(sql_manager, status="pending")
+    assert child.current_location == expected_location
+    assert child.url == expected_location + "opinion.pdf"
+
+
 async def test_deferred_invalid_row_is_flagged_and_kept_whole(
     sql_manager: SQLManager,
 ) -> None:

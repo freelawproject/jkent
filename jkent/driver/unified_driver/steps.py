@@ -491,9 +491,7 @@ class StepExecutor:
                             functools.partial(
                                 self.queue._stage_enqueue_request,
                                 item,
-                                self._enqueue_ctx(
-                                    item, response, parent_request
-                                ),
+                                self._enqueue_ctx(response, parent_request),
                                 request_id,
                                 staged,
                             )
@@ -520,22 +518,24 @@ class StepExecutor:
 
     @staticmethod
     def _enqueue_ctx(
-        req: Request, response: Response, parent_request: Request
+        response: Response, parent_request: Request
     ) -> Response | Request:
-        """Pick the URL-resolution context for an enqueued request.
+        """Pick the URL-resolution context for a step's yielded requests.
 
-        A navigating request resolves against the response it came from;
-        a nonnavigating/archive request resolves against its parent.
+        Fetching a navigating request moves the location to its response's
+        final URL, so its children, of any kind, resolve against that
+        response. Fetching a nonnavigating or archive request leaves the
+        location where it was, so its children resolve against the parent
+        request's ``current_location``.
 
         Args:
-            req: The request being enqueued.
-            response: The response its step ran on.
+            response: The response the step ran on.
             parent_request: The request that produced that response.
 
         Returns:
             The response or request URLs resolve against.
         """
-        if not req.nonnavigating and not req.archive:
+        if not parent_request.nonnavigating and not parent_request.archive:
             return response
         return parent_request
 
@@ -647,7 +647,7 @@ class StepExecutor:
                 functools.partial(
                     self._stage_promoted_child,
                     child,
-                    self._enqueue_ctx(child, response, parent_request),
+                    self._enqueue_ctx(response, parent_request),
                     parent_request_id,
                     staged,
                     rec,
