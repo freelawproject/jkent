@@ -1152,9 +1152,45 @@ async def test_unmatched_sub_request_body_is_served_only_when_unambiguous(
 
     assert (cached.body if cached is not None else None) == served
     # A body a capture did send still gets that capture's response.
+    lookup = await transport._parent_sub_requests(parent_id)
     exact = await lookup("POST", url, bodies[1])
     assert exact is not None
     assert exact.body == (b"first" if bodies[0] == bodies[1] else b"second")
+
+
+async def test_repeated_sub_request_replays_captures_in_order(
+    memory_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A request the parent made twice gets each stored answer in turn.
+
+    A page that polls (first "loading", then the content) must replay to
+    the content; once the captures run out, the network answers, as for
+    any request the parent's navigation did not store.
+    """
+    sf = memory_session_factory
+    transport = PlaywrightTransport(_Scraper(), db=_sql_manager(sf))
+    url = "https://x.example/status.json"
+    parent_id = await _insert_request_row(sf, "https://x.example/parent")
+    captures = []
+    for response in (b"loading", b"<a href='/target'>ready</a>"):
+        capture = IncidentalCapture(
+            resource_type="fetch", method="GET", url=url
+        )
+        capture.status_code = 200
+        capture.response_headers_json = "{}"
+        capture.set_body(response, compress(response))
+        captures.append(capture)
+    db = transport._db
+    assert db is not None
+    await db.replace_incidental_requests(parent_id, captures)
+
+    lookup = await transport._parent_sub_requests(parent_id)
+    first = await lookup("GET", url, None)
+    second = await lookup("GET", url, None)
+
+    assert first is not None and first.body == b"loading"
+    assert second is not None and second.body == b"<a href='/target'>ready</a>"
+    assert await lookup("GET", url, None) is None
 
 
 async def test_resolve_no_via_child_navigates_to_own_url(
