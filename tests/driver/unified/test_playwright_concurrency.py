@@ -361,7 +361,15 @@ async def test_concurrent_resolves_isolate_snapshot_and_incidentals(
                     )
                 )
             ).all()
-        assert rows, "no incidentals captured"
+        # Every page's own navigation and sub-resource fetch was stored
+        # against that page's request.
+        expected = {
+            (rid, f"{server.base_url}/{kind}/{pid}")
+            for (_w, rid, pid, _url) in plan
+            for kind in ("fp", "sub")
+        }
+        missing = expected - {(parent_id, url) for parent_id, url in rows}
+        assert not missing, f"incidentals not captured: {sorted(missing)}"
         misattributed = [
             (parent_id, url)
             for parent_id, url in rows
