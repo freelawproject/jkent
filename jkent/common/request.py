@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+from collections import Counter
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -781,6 +782,14 @@ class Request:
         result substituted everywhere — the HTTP and browser transports must
         submit identical data.
 
+        In a pair list a resolver can stand in at several places under one
+        name: each control of a name rendered more than once, then one
+        place for what is left over (see ``Form.submit``). A list result is
+        spread across them, one value per place in order, with the last
+        place taking the rest; a place left without a value is dropped,
+        except the first, which keeps an empty result. A string result
+        takes the first place.
+
         Returns:
             ``self`` when there is nothing to resolve; otherwise a new
             Request carrying the resolved values.
@@ -831,11 +840,39 @@ class Request:
         def substitute(d: dict[str, Any]) -> dict[str, Any]:
             return {name: concrete(value) for name, value in d.items()}
 
+        def spread(pairs: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
+            # How many places each resolver has under each name, so its
+            # last place can take what is left over.
+            places = Counter(
+                (name, id(value)) for name, value in pairs if callable(value)
+            )
+            seen: Counter[tuple[str, int]] = Counter()
+            out: list[tuple[str, Any]] = []
+            for name, value in pairs:
+                if not callable(value):
+                    out.append((name, value))
+                    continue
+                key = (name, id(value))
+                result = resolved[id(value)]
+                place = seen[key]
+                seen[key] += 1
+                if isinstance(result, str):
+                    if place == 0:
+                        out.append((name, result))
+                elif place == places[key] - 1:
+                    if place == 0 or result[place:]:
+                        out.append((name, result[place:]))
+                elif place < len(result):
+                    out.append((name, result[place]))
+                elif place == 0:
+                    out.append((name, []))
+            return out
+
         def substitute_payload(payload: Any) -> Any:
             if isinstance(payload, dict):
                 return substitute(payload)
             if isinstance(payload, list):
-                return [(name, concrete(value)) for name, value in payload]
+                return spread(payload)
             return payload
 
         new_params = replace(
