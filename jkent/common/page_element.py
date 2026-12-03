@@ -189,6 +189,10 @@ class FormField:
             option of a ``<select multiple>`` rendered unselected. It
             submits nothing, and is kept so that a ``Form.submit`` override
             can check or select it where it sits.
+        select: For an option of a ``<select multiple>``, which select it
+            belongs to: the position of the select's first option among
+            the form's fields. Same-named selects each submit an
+            override's values at their own position.
     """
 
     name: str
@@ -197,6 +201,7 @@ class FormField:
     options: list[str] | None = None
     element_id: str | None = None
     checked: bool = True
+    select: int | None = None
 
 
 @dataclass(frozen=True)
@@ -284,12 +289,14 @@ class _Slot:
         kind: How it takes an override's values.
         checked: Whether it submits as rendered: ``False`` only for a box
             or option rendered unchecked/unselected.
+        select: For an ``"option"``, which ``<select multiple>`` it is in.
     """
 
     name: str
     value: str
     kind: _SlotKind = "value"
     checked: bool = True
+    select: int | None = None
 
 
 def _fill_positions(
@@ -337,22 +344,36 @@ def _check_boxes(
 def _select_options(
     slots: list[_Slot], members: list[int], values: list[str]
 ) -> tuple[list[tuple[int, str]], list[str]]:
-    """Select each distinct value, at the ``<select multiple>``'s position.
+    """Select each distinct value, at its ``<select multiple>``'s position.
 
-    The selected options submit in option order, then a value no option
-    carries, which the browser transport adds to the select as an option.
+    Each value selects one option carrying it: one already selected if any
+    is, else the first in document order, so of several same-named selects
+    the one that submits a value as rendered keeps it. A select's selected
+    options submit where it sits, in option order; a value no option
+    carries follows the first select's, and the browser transport adds it
+    to that select as an option.
 
     Returns:
         ``(slot index, value)`` for each value placed, and the values left
         over.
     """
     wanted = list(dict.fromkeys(values))
-    selected: list[str] = []
+    chosen: set[int] = set()
+    for rendered in (True, False):
+        for i in members:
+            if slots[i].checked == rendered and slots[i].value in wanted:
+                wanted.remove(slots[i].value)
+                chosen.add(i)
+    selects: dict[int | None, list[int]] = {}
     for i in members:
-        if slots[i].value in wanted:
-            wanted.remove(slots[i].value)
-            selected.append(slots[i].value)
-    return [(members[0], value) for value in [*selected, *wanted]], []
+        selects.setdefault(slots[i].select, []).append(i)
+    placed = [
+        (options[0], slots[i].value)
+        for options in selects.values()
+        for i in options
+        if i in chosen
+    ]
+    return [*placed, *((members[0], value) for value in wanted)], []
 
 
 def _merge_overrides(
@@ -617,6 +638,7 @@ class Form:
                     field.value or "",
                     _slot_kind(field.field_type),
                     field.checked,
+                    field.select,
                 )
             )
         return slots
@@ -1402,6 +1424,7 @@ class PageElement:
             # A multi-select submits one pair per selected option and nothing
             # when none are selected (no first-option default). Every option
             # is kept, so an override can select it where it sits.
+            select = len(fields)
             for option, option_value in zip(options, option_values):
                 fields.append(
                     FormField(
@@ -1410,6 +1433,7 @@ class PageElement:
                         value=option_value,
                         options=option_values,
                         checked=option.get_attribute("selected") is not None,
+                        select=select,
                     )
                 )
             return

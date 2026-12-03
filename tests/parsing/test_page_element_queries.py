@@ -717,6 +717,10 @@ _TAGS = (
     '<option value="a" selected>A</option><option value="b">B</option>'
     "</select>"
 )
+_TAGS_B = (
+    '<select name="tags" multiple><option value="b" selected>B</option>'
+    "</select>"
+)
 
 _OVERRIDE_CASES: list[tuple[str, str, _Overrides, list[tuple[str, Any]]]] = [
     (
@@ -742,6 +746,24 @@ _OVERRIDE_CASES: list[tuple[str, str, _Overrides, list[tuple[str, Any]]]] = [
         _TAGS + _AFTER,
         {"tags": []},
         [("tags", []), ("after", "x")],
+    ),
+    (
+        "same-named multi-selects each submit their own values",
+        _TAGS + _AFTER + _TAGS_B + _GO,
+        {"tags": ["a", "b"]},
+        [("tags", "a"), ("after", "x"), ("tags", "b"), ("go", "1")],
+    ),
+    (
+        "a value no same-named select carries goes to the first",
+        _TAGS + _AFTER + _TAGS_B,
+        {"tags": ["z", "b"]},
+        [("tags", "z"), ("after", "x"), ("tags", "b")],
+    ),
+    (
+        "a value two same-named selects carry goes to the first",
+        _TAGS + _AFTER + _TAGS,
+        {"tags": ["b"]},
+        [("tags", "b"), ("after", "x")],
     ),
     (
         "a checkbox group's values stay at their boxes",
