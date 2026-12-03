@@ -30,15 +30,16 @@ logger = logging.getLogger(__name__)
 # body() read that never resolves.
 _DRAIN_TIMEOUT_S = 10.0
 
-# URL pre-filter for request-time blocking. Interception is deliberately
-# scoped by this pattern rather than "**/*": Playwright disables the HTTP
-# cache for every request it intercepts, and a catch-all route would turn
-# stylesheet/script cache hits back into network fetches — the opposite of
-# what blocking is for. A *callable* url matcher would also collapse to
-# "**/*" (see RouteHandler.prepare_interception_patterns), so this must stay
-# a regex. resource_type still makes the actual decision in the handler;
-# this only narrows what we are willing to look at, so a blockable type
-# served from an extensionless URL is fetched normally rather than dropped.
+# URL pre-filter for request-time blocking. Interception is scoped by this
+# pattern rather than "**/*" so that only requests that could be blocked pay
+# the round trip to the handler. It does not keep the browser's HTTP cache:
+# having any route on a page turns the cache off for every request the page
+# makes, in Chromium and Firefox alike, however narrow the pattern. A
+# *callable* url matcher would collapse to "**/*" (see
+# RouteHandler.prepare_interception_patterns), so this must stay a regex.
+# resource_type still makes the actual decision in the handler; this only
+# narrows what we are willing to look at, so a blockable type served from an
+# extensionless URL is fetched normally rather than dropped.
 _BLOCKABLE_URL_RE = re.compile(
     r"\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg"
     r"|woff2?|ttf|otf|eot"
