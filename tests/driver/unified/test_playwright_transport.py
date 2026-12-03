@@ -1021,7 +1021,7 @@ async def _store_parent_incidentals(
             capture(
                 "GET",
                 "/app.js",
-                b"window.cached = 1;",
+                b"document.documentElement.dataset.cached = '1';",
                 resource_type="script",
             ),
             capture("GET", "/data.json", b"cached-get"),
@@ -1056,7 +1056,11 @@ async def check_staging_serves_sub_requests(
     )
 
     page = handle.page
-    assert await page.evaluate("window.cached") == 1
+    # Read off the DOM: camoufox evaluates in an isolated world, which does
+    # not see globals the page's own scripts set.
+    assert (
+        await page.evaluate("document.documentElement.dataset.cached") == "1"
+    )
     assert await page.evaluate("document.body.dataset.get") == "cached-get"
     assert await page.evaluate("document.body.dataset.post") == "cached-post"
     assert await page.evaluate("document.body.dataset.miss") == '{"miss":1}'
