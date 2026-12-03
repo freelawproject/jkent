@@ -25,6 +25,9 @@ single behaviour:
   *non-first* one activated.
 * :func:`buttonless_cases` — POST forms with no submit control at all,
   submitted with no ``submit_selector``.
+* :func:`link_submitter_cases` — POST forms submitted through a link (an
+  ASP.NET ``LinkButton``) named by ``submit_selector``, submit buttons
+  beside it.
 * :func:`postback_cases` — ASP.NET postbacks: ``__EVENTTARGET`` set through
   ``data=`` in a form with submit controls, and no ``submit_selector``.
 * :func:`default_submitter_cases` — POST forms with two or three submit
@@ -87,6 +90,7 @@ from tests.form_conformance.model import (
     DISABLED_CHECKBOX,
     DISABLED_TEXT,
     HIDDEN,
+    LINK,
     MULTISELECT,
     RADIOS,
     SELECT,
@@ -686,6 +690,38 @@ def buttonless_cases(draw: DrawFn) -> FormCase:
 
 
 @st.composite
+def link_submitter_cases(draw: DrawFn) -> FormCase:
+    """A form submitted through a link that ``submit_selector`` names.
+
+    The link is no submit control, so the form goes with no submitter
+    pair, whatever submit buttons sit beside it.
+    """
+    controls, idx = _plain_controls(draw, _INPUT_KINDS, 0, 0, 3)
+    for _ in range(draw(st.integers(min_value=0, max_value=2))):
+        controls.append(
+            _styled_submit(
+                draw,
+                idx,
+                name=draw(st.sampled_from(["btn", "act", ""])),
+                activated=False,
+            )
+        )
+        idx += 1
+    controls.append(
+        Control(
+            kind=LINK,
+            name="",
+            elem_id=f"c{idx}",
+            label=draw(_TOKEN),
+            activated=True,
+        )
+    )
+    return FormCase(
+        method="POST", controls=tuple(draw(st.permutations(controls)))
+    )
+
+
+@st.composite
 def postback_cases(draw: DrawFn) -> FormCase:
     """An ASP.NET postback from a form that has submit controls.
 
@@ -892,6 +928,7 @@ def wild_name_cases(draw: DrawFn) -> FormCase:
             fieldset_cases(),
             extra_cases(),
             multi_submit_cases(),
+            link_submitter_cases(),
             default_submitter_cases(),
             buttonless_cases(),
             group_override_cases(),

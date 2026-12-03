@@ -578,6 +578,27 @@ _FORM_CASES: list[tuple[str, str, Selector | None, list[tuple[str, str]]]] = [
         [("q", "bees"), ("action", "search")],
     ),
     (
+        # An ASP.NET LinkButton: the browser transports submit its form
+        # with no submitter, so no button's pair goes.
+        "submit_selector naming a link sends no submit pair",
+        _Q + _TWO_SUBMITS + '<a id="lnkNext" href="#">Next</a>',
+        CSS("#lnkNext"),
+        [("q", "bees")],
+    ),
+    (
+        "submit_selector naming a type=button sends no submit pair",
+        _Q + _TWO_SUBMITS + '<input type="button" name="b" value="B"/>',
+        XPath('.//input[@name="b"]'),
+        [("q", "bees")],
+    ),
+    (
+        # A disabled control never submits, so naming one names nothing.
+        "submit_selector naming a disabled submit falls back to the first",
+        _Q + _TWO_SUBMITS + '<input type="submit" id="off" disabled/>',
+        CSS("#off"),
+        [("q", "bees"), ("action", "search")],
+    ),
+    (
         "a named <button> is an implicit type=submit",
         _Q + '<button name="action" value="search">Search</button>',
         None,
