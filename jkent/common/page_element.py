@@ -332,8 +332,14 @@ def _merge_overrides(
     appends them as hidden inputs, in the order of their names' first
     pairs. A name no control carries is appended after those. A name that
     places no value at all stays as an empty list at its first control,
-    so the browser transport still clears its rendered controls. A
-    resolver is one value, at the name's first submitting control.
+    so the browser transport still clears its rendered controls.
+
+    A resolver's values are not known yet, so it stands in at each
+    submitting control of its name and once more among the leftovers;
+    :meth:`Request.resolve_deferred_fields` spreads its result across
+    those places as a list is spread here. For a checkbox/radio group or a
+    ``<select multiple>`` it stands in once, at the name's first control,
+    and takes its whole result there.
 
     Args:
         slots: The rendered form's submission places, in document order.
@@ -367,10 +373,15 @@ def _merge_overrides(
         kinds = {slots[i].kind for i in members}
         for i in members:
             placed[i] = []
-        left: list[str] = []
+        left: list[str | FieldResolver] = []
         if callable(merged):
-            positions = [i for i in members if slots[i].checked] or members
-            placed[positions[0]].append((name, merged))
+            if kinds <= {"checkbox", "radio"} or kinds == {"option"}:
+                placed[members[0]].append((name, merged))
+            else:
+                for i in members:
+                    if slots[i].checked:
+                        placed[i].append((name, merged))
+                left = [merged]
         else:
             values = [*merged] if isinstance(merged, list) else [merged]
             fill = (
@@ -383,7 +394,7 @@ def _merge_overrides(
             filled, unsent = fill(slots, members, values)
             for i, value in filled:
                 placed[i].append((name, value))
-            left = unsent
+            left = [*unsent]
         if not any(placed[i] for i in members):
             placed[members[0]].append((name, []))
         if left:

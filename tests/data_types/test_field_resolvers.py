@@ -102,7 +102,77 @@ async def test_resolver_may_return_a_list():
 
     resolved = await request.resolve_deferred_fields()
 
-    assert resolved.request.data == [("q", ""), ("captcha", ["a", "b"])]
+    # The value past the one control goes where a surplus value goes.
+    assert resolved.request.data == [
+        ("q", ""),
+        ("captcha", "a"),
+        ("captcha", ["b"]),
+    ]
+
+
+def _split_form() -> Form:
+    """``d`` rendered twice, around ``n``, then a submit button."""
+    return Form(
+        action="https://example.com/search",
+        method="POST",
+        fields=[
+            FormField(name="d", field_type="text", value="1"),
+            FormField(name="n", field_type="text", value="x"),
+            FormField(name="d", field_type="text", value="2"),
+            FormField(name="go", field_type="submit", value="1"),
+        ],
+        selector=Selector.XPath("//form"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (["u", "v"], [("d", "u"), ("n", "x"), ("d", "v"), ("go", "1")]),
+        (["u"], [("d", "u"), ("n", "x"), ("go", "1")]),
+        ("s", [("d", "s"), ("n", "x"), ("go", "1")]),
+        ([], [("d", []), ("n", "x"), ("go", "1")]),
+        (
+            ["u", "v", "w"],
+            [("d", "u"), ("n", "x"), ("d", "v"), ("go", "1"), ("d", ["w"])],
+        ),
+    ],
+)
+async def test_resolver_result_spreads_like_a_list(
+    result: FieldValue, expected: list[tuple[str, FieldValue]]
+):
+    """A resolver over a repeated name fills each control, as a list does.
+
+    The list given directly is laid over the controls by ``Form.submit``;
+    a resolver's result has to land on the wire the same way.
+    """
+    resolver, _ = _counting_resolver(result)
+    request = _split_form().submit(data={"d": resolver}, step="parse")
+
+    resolved = await request.resolve_deferred_fields()
+
+    assert isinstance(resolved.via, ViaFormSubmit)
+    assert resolved.request.data == expected
+    assert resolved.via.field_data == expected
+    direct = _split_form().submit(
+        data={
+            "d": list[str | None](result)
+            if isinstance(result, list)
+            else result
+        },
+        step="parse",
+    )
+    assert _flat(resolved.request.data) == _flat(direct.request.data)
+
+
+def _flat(pairs: object) -> list[tuple[str, str]]:
+    """The pairs as the wire sees them: one per value."""
+    assert isinstance(pairs, list)
+    return [
+        (name, item)
+        for name, value in pairs
+        for item in (value if isinstance(value, list) else [value])
+    ]
 
 
 async def test_resolve_works_without_via():
