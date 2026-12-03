@@ -560,6 +560,11 @@ class Form:
         structure-based) — we fall back to the first submit control,
         matching a browser's implicit-submission default and the prior behavior.
 
+        That fallback also covers a selector whose predicates match nothing
+        in the form, a disabled control included. This is deliberate, and
+        differs from the browser transports, which fail the request as a
+        transient when ``submit_selector`` matches nothing.
+
         Returns:
             The activated ``FormField``, or None when the form has no submit
             control (e.g. a JS/``__EVENTTARGET`` submission) or
@@ -650,7 +655,9 @@ class Form:
                 :meth:`Request.resolve_deferred_fields`), so a scraper can
                 fetch e.g. a captcha solution from an external service.
             submit_selector: Optional ``CSS``/``XPath`` selector for the
-                submit element (relative to the form).
+                submit element (relative to the form). One that matches
+                nothing falls back to the first submit control here, while
+                the browser transports fail the request on it.
             request_params: Optional HTTPRequestParams field overrides (e.g.
                 {"timeout": 30}). Wins over the form-derived values, except for
                 url/method/params/data which are always set by the form.
