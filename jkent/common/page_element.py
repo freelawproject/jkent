@@ -375,12 +375,9 @@ def _merge_overrides(
     places no value at all stays as an empty list at its first control,
     so the browser transport still clears its rendered controls.
 
-    A resolver's values are not known yet, so it stands in at each
-    submitting control of its name and once more among the leftovers;
-    :meth:`Request.resolve_deferred_fields` spreads its result across
-    those places as a list is spread here. For a checkbox/radio group or a
-    ``<select multiple>`` it stands in once, at the name's first control,
-    and takes its whole result there.
+    A resolver's values are not known yet, so it stands in once, at its
+    name's first control; :meth:`Request.resolve_deferred_fields` merges
+    the overrides again once it has the result.
 
     Args:
         slots: The rendered form's submission places, in document order.
@@ -414,15 +411,9 @@ def _merge_overrides(
         kinds = {slots[i].kind for i in members}
         for i in members:
             placed[i] = []
-        left: list[str | FieldResolver] = []
+        left: list[str] = []
         if callable(merged):
-            if kinds <= {"checkbox", "radio"} or kinds == {"option"}:
-                placed[members[0]].append((name, merged))
-            else:
-                for i in members:
-                    if slots[i].checked:
-                        placed[i].append((name, merged))
-                left = [merged]
+            placed[members[0]].append((name, merged))
         else:
             values = [*merged] if isinstance(merged, list) else [merged]
             fill = (
@@ -484,6 +475,15 @@ def _submitter_pairs(field: FormField) -> list[tuple[str, str]]:
     if not field.name:
         return []
     return [(field.name, field.value or "")]
+
+
+def _resolved(value: FieldValue) -> str | list[str | None]:
+    """A resolver's result as the override it stands for.
+
+    Returns:
+        ``value``, a list copied to the override's item type.
+    """
+    return list[str | None](value) if isinstance(value, list) else value
 
 
 def _sets_event_target(field_data: FieldData) -> bool:
@@ -673,10 +673,8 @@ class Form:
         # The engine-prefixed string form: what the transport resolves and
         # what the via stores.
         submit_string = _normalize_submit_selector(submit_selector)
-        by_name: dict[str, str | list[str | None] | FieldResolver] = {
-            _normalize_selector_key(key): (
-                FormPlaceholder(override) if callable(override) else override
-            )
+        by_name = {
+            _normalize_selector_key(key): override
             for key, override in (data or {}).items()
         }
         # An ``__EVENTTARGET`` postback with no ``submit_selector`` is a
@@ -688,7 +686,28 @@ class Form:
         activated_submit = (
             None if posts_back else self._activated_submit(submit_string)
         )
-        field_data = _merge_overrides(self._slots(activated_submit), by_name)
+        slots = self._slots(activated_submit)
+
+        def merge(resolved: Mapping[int, FieldValue]) -> FieldData:
+            return _merge_overrides(
+                slots,
+                {
+                    name: _resolved(resolved[id(override)])
+                    if callable(override)
+                    else override
+                    for name, override in by_name.items()
+                },
+            )
+
+        field_data = _merge_overrides(
+            slots,
+            {
+                name: FormPlaceholder(override, merge)
+                if callable(override)
+                else override
+                for name, override in by_name.items()
+            },
+        )
 
         # Create request based on method
         method_enum = (

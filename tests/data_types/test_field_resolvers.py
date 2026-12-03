@@ -11,8 +11,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from lxml import html
 
-from jkent.common.page_element import Form, FormField
+from jkent.common.page_element import Form, FormField, PageElement
 from jkent.common.via import FormPlaceholder
 from jkent.data_types import (
     FieldResolver,
@@ -111,7 +112,7 @@ async def test_resolver_may_return_a_list():
     assert resolved.request.data == [
         ("q", ""),
         ("captcha", "a"),
-        ("captcha", ["b"]),
+        ("captcha", "b"),
     ]
 
 
@@ -139,7 +140,7 @@ def _split_form() -> Form:
         ([], [("d", []), ("n", "x"), ("go", "1")]),
         (
             ["u", "v", "w"],
-            [("d", "u"), ("n", "x"), ("d", "v"), ("go", "1"), ("d", ["w"])],
+            [("d", "u"), ("n", "x"), ("d", "v"), ("go", "1"), ("d", "w")],
         ),
     ],
 )
@@ -167,17 +168,78 @@ async def test_resolver_result_spreads_like_a_list(
         },
         step="parse",
     )
-    assert _flat(resolved.request.data) == _flat(direct.request.data)
+    assert resolved.request.data == direct.request.data
 
 
-def _flat(pairs: object) -> list[tuple[str, str]]:
-    """The pairs as the wire sees them: one per value."""
-    assert isinstance(pairs, list)
-    return [
-        (name, item)
-        for name, value in pairs
-        for item in (value if isinstance(value, list) else [value])
-    ]
+_AFTER = '<input name="after" value="x"/>'
+
+
+@pytest.mark.parametrize(
+    ("controls", "name", "result"),
+    [
+        pytest.param(
+            '<input name="r" type="radio" value="a"/>'
+            + _AFTER
+            + '<input name="r" type="radio" value="b" checked/>',
+            "r",
+            "b",
+            id="a radio group's value stays at its checked box",
+        ),
+        pytest.param(
+            '<input name="t" type="checkbox" value="a"/>'
+            + _AFTER
+            + '<input name="t" type="checkbox" value="b"/>',
+            "t",
+            ["b"],
+            id="a checkbox group's value goes to the box carrying it",
+        ),
+        pytest.param(
+            '<input name="t" type="checkbox" value="a" checked/>'
+            + _AFTER
+            + '<input name="t" type="checkbox" value="b"/>'
+            + '<input name="z" value="1"/>',
+            "t",
+            ["z", "b"],
+            id="a value no box carries still goes after the rendered fields",
+        ),
+        pytest.param(
+            '<select name="s" multiple><option>a</option><option>b</option>'
+            "</select>" + _AFTER,
+            "s",
+            ["z", "b"],
+            id="a multi-select takes its values at the select",
+        ),
+    ],
+)
+async def test_resolver_result_lands_where_the_value_would(
+    controls: str, name: str, result: FieldValue
+):
+    """A resolver's result is placed as the same value given directly.
+
+    A group's or multi-select's boxes and options say where each value
+    goes, so its result cannot be placed until it is known.
+    """
+    form = PageElement(
+        html.fromstring(f'<form action="/x" method="post">{controls}</form>'),
+        "https://example.com/",
+    ).find_form(Selector.XPath("//form"), "form")
+    resolver, _ = _counting_resolver(result)
+
+    resolved = await form.submit(
+        data={name: resolver}, step="parse"
+    ).resolve_deferred_fields()
+
+    direct = form.submit(
+        data={
+            name: list[str | None](result)
+            if isinstance(result, list)
+            else result
+        },
+        step="parse",
+    )
+    assert resolved.request.data == direct.request.data
+    assert isinstance(resolved.via, ViaFormSubmit)
+    assert resolved.via.field_data == direct.request.data
 
 
 async def test_resolve_works_without_via():
