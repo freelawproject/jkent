@@ -6,10 +6,11 @@ interleaving, fresh after release, rebuilt after a crash. The page-registry
 half runs against a real browser; the crash/generation half uses the
 browser-free recovery override (single-flight rebuild under the generation).
 
-Concurrent DOM-snapshot / incidental isolation: under forced
-interleaving, each ``resolve`` snapshots ITS page (no content/url bleed) and
-each captured incidental is tagged to ITS ``request_id`` (no cross-contamination
-across worker pages).
+Concurrent DOM-snapshot / incidental isolation: with every resolve held
+between its snapshot and its persist until all have snapshotted, each
+``resolve`` snapshots ITS page (no content/url bleed) and each captured
+incidental is tagged to ITS ``request_id`` (no cross-contamination across
+worker pages).
 
 Browser-gated: skipped cleanly when no engine launches. Every transport opened
 here is torn down (yield+finally / try+finally) so no browser process leaks.
@@ -270,18 +271,29 @@ async def iso_transport(
         await subject.aclose()
 
 
-def _patch_resolve_yields(transport: PlaywrightTransport) -> None:
-    """Force interleaving at the snapshot→persist boundary inside ``_resolve``."""
-    original = transport._resolve
+def _hold_persists_until_all_snapshotted(
+    transport: PlaywrightTransport, n_resolves: int
+) -> None:
+    """Hold each ``_resolve`` at its incidental persist until all reach it.
+
+    The persist's arguments are built from the worker page's captures after
+    its DOM snapshot, so every one of the ``n_resolves`` resolves has
+    snapshotted and drained its captures before any of them persists.
+    """
+    db = transport._db
+    assert db is not None
+    original = db.replace_incidental_requests
+    barrier = asyncio.Barrier(n_resolves)
 
     @functools.wraps(original)
-    async def patched(*args: Any, **kwargs: Any) -> Any:
-        await asyncio.sleep(0)
-        result = await original(*args, **kwargs)
-        await asyncio.sleep(0)
-        return result
+    async def held(*args: Any, **kwargs: Any) -> list[int]:
+        # Bounded: a resolve that fails before its persist fails the test
+        # instead of leaving the others waiting forever.
+        async with asyncio.timeout(30):
+            await barrier.wait()
+        return await original(*args, **kwargs)
 
-    transport._resolve = patched  # type: ignore[method-assign]
+    db.replace_incidental_requests = held  # type: ignore[method-assign]
 
 
 async def test_concurrent_resolves_isolate_snapshot_and_incidentals(
@@ -292,13 +304,14 @@ async def test_concurrent_resolves_isolate_snapshot_and_incidentals(
 
     Each response's content/url must be ITS served page (no snapshot bleed),
     and each captured incidental must be tagged to ITS request_id (no
-    cross-attribution). Drives one worker page per request and forces
-    interleaving with ``asyncio.sleep(0)`` at the snapshot→persist boundary.
+    cross-attribution). Drives one worker page per request, and holds every
+    resolve between its snapshot and its incidental persist until all of
+    them have snapshotted.
     """
     transport = iso_transport
-    _patch_resolve_yields(transport)
     sf = memory_session_factory
     n_pages = 6
+    _hold_persists_until_all_snapshotted(transport, n_pages)
     app, page_ids = _fingerprint_app(n_pages)
     server = await start_app(app)
     try:
