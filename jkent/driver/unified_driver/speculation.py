@@ -262,7 +262,9 @@ class SpeculationManager(AsyncSpeculationSupport):
         Args:
             advance: Move each cursor past its highest success. Only for a
                 run that completed: probes resolve out of order, so one
-                that ended otherwise may have left lower ids unresolved.
+                that ended otherwise may have left lower ids unresolved. A
+                probe that failed for good does not hold the cursor back;
+                see ``ScrapeRun.persisted_cursors``.
 
         Returns:
             ``{persist_key: template.resume_after(highest_successful_id)}``
