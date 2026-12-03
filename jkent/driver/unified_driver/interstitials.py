@@ -1004,9 +1004,15 @@ class CloudflareHandler(InterstitialHandler):
             )
             return "ready"
 
-        outcome = await _first_success(
-            _ready(), *self._interactive_waiters(page, self._READY_TIMEOUT_MS)
-        )
+        # A watch armed before the reload may already have its signal; the
+        # race is only for one still waiting, where a waiter that needs fewer
+        # turns of the loop than ``_ready`` would otherwise be reported.
+        outcome: str | None = "ready"
+        if not flow.ready.is_set():
+            outcome = await _first_success(
+                _ready(),
+                *self._interactive_waiters(page, self._READY_TIMEOUT_MS),
+            )
         if outcome == "ready":
             logger.info("Cloudflare orchestrator ready (2 flow-POST 200s)")
         elif outcome is not None:
