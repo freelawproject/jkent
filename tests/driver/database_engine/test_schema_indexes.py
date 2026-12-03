@@ -188,23 +188,127 @@ async def test_dedup_lookup_is_a_covering_search(
         conn.close()
 
 
+async def test_one_status_index_serves_every_dequeue(
+    initialized_db: object, db_path: Path
+) -> None:
+    """``requests`` carries one full index led by ``status``: the lane index.
+
+    A ``(status, priority, id)`` index once served the dequeue that claims
+    from any lane. Every insert and status move paid for both, and the
+    lane index serves that dequeue too (one search per pending lane, see
+    below), so it was dropped. ``idx_requests_preresolved`` is partial:
+    only pre-resolved rows pay for it.
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        partial = {
+            name
+            for _seq, name, _unique, _origin, is_partial in conn.execute(
+                "PRAGMA index_list('requests')"
+            )
+            if is_partial
+        }
+        led_by_status = sorted(
+            name
+            for name, (_origin, columns) in _index_columns(
+                conn, "requests"
+            ).items()
+            if columns[:1] == ("status",) and name not in partial
+        )
+    finally:
+        conn.close()
+
+    assert led_by_status == ["idx_requests_status_lane_priority"]
+    assert partial == {"idx_requests_preresolved"}
+
+
+def _sorts_below_the_top(conn: sqlite3.Connection, query: str) -> list[str]:
+    """Temp b-tree lines of *query*'s plan that are not its outermost sort.
+
+    The outermost ``ORDER BY`` sorts one candidate row per lane; a temp
+    b-tree anywhere deeper would be sorting rows of the table.
+    """
+    return [
+        detail
+        for _id, parent, _notused, detail in conn.execute(
+            "EXPLAIN QUERY PLAN " + query
+        )
+        if "TEMP B-TREE" in detail and parent != 0
+    ]
+
+
 @pytest.mark.parametrize("analyzed", _STATS_REGIMES)
-async def test_dequeue_order_is_served_by_the_status_priority_index(
+async def test_any_lane_dequeue_searches_each_pending_lane_by_its_own_index(
     initialized_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
     db_path: Path,
     analyzed: bool,
 ) -> None:
-    """Priority then FIFO-by-id needs no sort, with or without statistics."""
+    """Claiming from any lane is the per-lane search over every lane.
+
+    The lanes are read off ``idx_requests_status_lane_priority`` itself —
+    a seek for the lowest pending lane, then one for each next one — so a
+    row in a lane the scraper's table does not name is still found, and
+    claimed, and fails loudly where it is decoded. Each lane's best row is
+    then one search of the same index, already in dequeue order; the only
+    sort is over one candidate row per lane.
+    """
     await _seeded_requests(initialized_db[1])
 
     conn = sqlite3.connect(db_path)
     try:
         if analyzed:
             conn.execute("ANALYZE")
-        plan = _plan(conn, _sql(next_pending_id()))
-        assert plan == [
-            "SEARCH requests USING INDEX idx_requests_status_priority "
-            "(status=?)"
+        query = _sql(next_pending_id())
+        plan = _plan(conn, query)
+        searches = [line for line in plan if line.startswith("SEARCH")]
+        assert searches == [
+            "SEARCH requests USING COVERING INDEX "
+            "idx_requests_status_lane_priority (status=?)",
+            "SEARCH requests_2 USING COVERING INDEX "
+            "idx_requests_status_lane_priority (status=? AND rate_limit>?)",
+            "SEARCH requests_1 USING INTEGER PRIMARY KEY (rowid=?)",
+            "SEARCH requests USING INDEX idx_requests_status_lane_priority "
+            "(status=? AND rate_limit=?)",
         ], plan
+        assert not any("SCAN requests" in line for line in plan), plan
+        assert _sorts_below_the_top(conn, query) == [], plan
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("analyzed", _STATS_REGIMES)
+async def test_lane_filtered_dequeue_searches_each_lane_by_its_own_index(
+    initialized_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    db_path: Path,
+    analyzed: bool,
+) -> None:
+    """Claiming for some lanes never walks the backlog of the others.
+
+    The worker claims only for the rate-limit lanes that can send, and the
+    lane it is not asking for is often the one with the deepest, most
+    urgent backlog (downloads). Each asked-for lane is one search of
+    ``idx_requests_status_lane_priority``, already in dequeue order, and
+    the pre-resolved rows of every lane one search of the partial
+    ``idx_requests_preresolved``; the only sort is over one candidate row
+    per search.
+    """
+    await _seeded_requests(initialized_db[1])
+
+    conn = sqlite3.connect(db_path)
+    try:
+        if analyzed:
+            conn.execute("ANALYZE")
+        plan = _plan(conn, _sql(next_pending_id([0, 2])))
+        searches = [line for line in plan if line.startswith("SEARCH")]
+        assert searches == [
+            *[
+                "SEARCH requests USING INDEX "
+                "idx_requests_status_lane_priority (status=? AND rate_limit=?)"
+            ]
+            * 2,
+            "SEARCH requests USING INDEX idx_requests_preresolved (status=?)",
+        ], plan
+        assert not any("SCAN requests" in line for line in plan), plan
+        assert _sorts_below_the_top(conn, _sql(next_pending_id([0, 2]))) == []
     finally:
         conn.close()
