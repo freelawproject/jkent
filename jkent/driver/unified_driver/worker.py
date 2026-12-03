@@ -693,6 +693,7 @@ class PoolWorker:
         if is_archive:
             archive_decision = await self._archive_should_download(request)
         page: AutowaitPage | None = None
+        flush_captures: Callable[[], Awaitable[None]] | None = None
         if archive_decision is not None and not archive_decision.download:
             response: Response = self._skipped_archive_response(
                 request, archive_decision
@@ -775,6 +776,7 @@ class PoolWorker:
             # autowait); the ``WorkerHandle`` default is None, which is what
             # HTTP/replay noop handles hand back.
             page = handle.page
+            flush_captures = handle.flush_captures
 
         # Track speculation outcome for @speculate requests before the
         # step runs (on the success path).
@@ -799,6 +801,7 @@ class PoolWorker:
                     request,
                     step_name,
                     page=page,
+                    flush_captures=flush_captures,
                     speculation_outcome=speculation_outcome,
                 )
 

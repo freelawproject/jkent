@@ -3,15 +3,18 @@
 The Playwright transport stores a navigation's incidental captures once, at
 the end of the resolve, and leaves a flush on the handle
 (``WorkerHandle.flush_captures``) that stores them again with whatever the
-page has fetched since. These tests drive a real Chromium page whose XHR the
-server holds until the test (or the step) releases it, so the XHR is
-answered after that first store by construction, not by timing.
+page has fetched since; the worker hands it to the step executor, whose
+autowait calls it on each fresh snapshot. These tests drive a real Chromium
+page whose XHR the server holds until the test (or the step's first,
+failing attempt) releases it, so the XHR is answered after that first store
+by construction, not by timing.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -23,6 +26,9 @@ from jkent.data_types import (
     HttpMethod,
     HTTPRequestParams,
     Request,
+    Response,
+    ScraperYield,
+    Singular,
 )
 from jkent.driver.database_engine.compression import decompress
 from jkent.driver.unified_driver.persistence import RequestQueue
@@ -30,9 +36,29 @@ from jkent.driver.unified_driver.transport import QueuedRequest
 from jkent.driver.unified_driver.transport.playwright_transport import (
     PlaywrightTransport,
 )
+from tests.db_queries import fetch_requests
+from tests.driver.unified.limiter_spies import TrackingRateLimiter
+from tests.driver.unified.test_playwright_transport import (
+    _pool_worker,
+    _RecordingQueue,
+    _RecordingStorage,
+)
+from tests.driver.unified.test_steps import (
+    FakeScraper,
+    _attach_step_metadata,
+    _make_executor,
+    _structural_exc,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import (
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Generator,
+    )
+
+    from playwright.async_api import Page
 
     from jkent.driver.database_engine.sql_manager import SQLManager
     from tests.servers import RouteHandler
@@ -96,12 +122,16 @@ class _LateSite:
 
 
 @pytest.fixture
-async def site(serve_routes: ServeRoutes) -> _LateSite:
+async def site(serve_routes: ServeRoutes) -> AsyncIterator[_LateSite]:
     late_site = _LateSite()
     late_site.base_url = await serve_routes(
         {"/page/{who}": late_site.page, "/late/{who}": late_site.late}
     )
-    return late_site
+    yield late_site
+    # A test that failed before releasing an XHR would otherwise hold the
+    # server's shutdown on it.
+    for event in late_site._release.values():
+        event.set()
 
 
 @pytest.fixture
@@ -236,3 +266,146 @@ async def test_the_next_request_disarms_the_flush(
 
     assert await transport.acquire(0) is handle
     assert handle.flush_captures is None
+
+
+def _done_marker(who: str) -> str:
+    """How a snapshot of the DOM shows ``#done-<who>`` (not the script)."""
+    return f'id="done-{who}"'
+
+
+def _late_step(
+    site: _LateSite, who: str, attempts: list[Response]
+) -> Callable[[Response], Generator[ScraperYield[Any], None, None]]:
+    """A step that needs ``#done-<who>`` and promotes the XHR behind it.
+
+    Its first attempt runs on the resolve's snapshot, taken while the
+    server still holds the XHR; only then is the XHR released, so autowait
+    must wait for it and the retry is the one that can promote it.
+    """
+
+    def step(response: Response) -> Generator[ScraperYield[Any], None, None]:
+        attempts.append(response)
+        if _done_marker(who) not in response.text:
+            site.release(who)
+            raise _structural_exc()
+        yield Request(
+            request=HTTPRequestParams(
+                method=HttpMethod.GET, url=site.late_url(who)
+            ),
+            step="parse",
+            nonnavigating=True,
+            incidental=Singular(url=f"*/late/{who}"),
+        )
+
+    return step
+
+
+async def test_autowait_stores_and_promotes_an_xhr_answered_while_waiting(
+    transport: PlaywrightTransport,
+    sql_manager: SQLManager,
+    site: _LateSite,
+) -> None:
+    """Two pages at once: each retry promotes its own late XHR.
+
+    Each request's stored incidentals are its navigation and its own XHR,
+    once each, with the XHR's body; neither page's XHR lands under the
+    other request.
+    """
+    pages = ("a", "b")
+    claimed = {
+        who: await _claimed_request(sql_manager, site.page_url(who))
+        for who in pages
+    }
+    attempts: dict[str, list[Response]] = {who: [] for who in pages}
+
+    async def run(worker_id: int, who: str) -> None:
+        handle = await transport.acquire(worker_id)
+        rid, request = claimed[who]
+        response = await transport.resolve(
+            handle, QueuedRequest(request=request, request_id=rid)
+        )
+        scraper = FakeScraper(_late_step(site, who, attempts[who]))
+        _attach_step_metadata(scraper, auto_await_timeout=10_000)
+        await _make_executor(sql_manager, scraper).complete_request(
+            rid,
+            response,
+            request,
+            "parse",
+            page=handle.page,
+            flush_captures=handle.flush_captures,
+        )
+
+    await asyncio.gather(*(run(i, who) for i, who in enumerate(pages)))
+
+    rows = await _incidental_rows(sql_manager)
+    children = await fetch_requests(sql_manager, status="pending")
+    for who in pages:
+        rid = claimed[who][0]
+        assert _done_marker(who) not in attempts[who][0].text
+        assert len(attempts[who]) >= 2
+        assert sorted((u, s) for p, u, s, _ in rows if p == rid) == [
+            (site.late_url(who), 200),
+            (site.page_url(who), 200),
+        ]
+        assert [b for p, u, _, b in rows if u == site.late_url(who)] == [
+            site.late_body(who)
+        ]
+        (child,) = [c for c in children if c.url == site.late_url(who)]
+        assert child.parent_request_id == rid
+        assert child.content_compressed is not None
+        assert decompress(child.content_compressed) == site.late_body(who)
+
+
+@dataclass
+class _FlushingExecutor:
+    """Releases the XHR, waits for the page to show it, then flushes."""
+
+    site: _LateSite
+    who: str
+    completed: list[int] = field(default_factory=list)
+
+    async def complete_request(
+        self,
+        request_id: int,
+        response: Response,
+        request: Request,
+        step_name: str,
+        *,
+        page: Page | None = None,
+        flush_captures: Callable[[], Awaitable[None]] | None = None,
+        **_: Any,
+    ) -> None:
+        assert page is not None
+        assert flush_captures is not None
+        self.site.release(self.who)
+        await page.wait_for_selector(f"#done-{self.who}", state="attached")
+        await flush_captures()
+        self.completed.append(request_id)
+
+
+async def test_the_worker_hands_the_step_the_handles_flush(
+    transport: PlaywrightTransport,
+    sql_manager: SQLManager,
+    site: _LateSite,
+) -> None:
+    """The flush the worker passes stores under the request it resolved."""
+    rid, request = await _claimed_request(sql_manager, site.page_url("w"))
+    executor = _FlushingExecutor(site, "w")
+    storage = _RecordingStorage()
+    worker = _pool_worker(
+        queue=_RecordingQueue(items=[(rid, request, None, False)]),
+        transport=transport,
+        rate_limiter=TrackingRateLimiter(),
+        executor=executor,
+        storage=storage,
+    )
+
+    await worker.run()
+
+    assert storage.failed == []
+    assert executor.completed == [rid]
+    rows = await _incidental_rows(sql_manager)
+    assert [(p, u, s) for p, u, s, _ in rows] == [
+        (rid, site.page_url("w"), 200),
+        (rid, site.late_url("w"), 200),
+    ]

@@ -367,6 +367,7 @@ class StepExecutor:
         step_name: str,
         *,
         page: AutowaitPage | None = None,
+        flush_captures: Callable[[], Awaitable[None]] | None = None,
         store_response: bool = True,
         speculation_outcome: SpeculationOutcome | None = None,
     ) -> None:
@@ -376,6 +377,11 @@ class StepExecutor:
         recorded for a probe (``hit``), stored with the response and again
         by the write that completes the request, which is the only one when
         ``store_response`` is off.
+
+        ``flush_captures`` is the page handle's
+        (``WorkerHandle.flush_captures``): autowait calls it on each fresh
+        snapshot so what the page fetched up to it is stored as this
+        request's incidentals before the step runs on it again.
         """
         if store_response:
             await self.storage.store_response(
@@ -412,6 +418,7 @@ class StepExecutor:
                 step_name,
                 auto_await_timeout,
                 page=page,
+                flush_captures=flush_captures,
                 staged=staged,
                 captures=captures,
                 speculation_outcome=speculation_outcome,
@@ -849,6 +856,7 @@ class StepExecutor:
         auto_await_timeout: int,
         *,
         page: AutowaitPage,
+        flush_captures: Callable[[], Awaitable[None]] | None,
         staged: StagedWrites,
         captures: _ParentCaptures,
         speculation_outcome: SpeculationOutcome | None,
@@ -884,6 +892,11 @@ class StepExecutor:
         A Playwright error from the page (it is navigating, or closed) ends
         the wait as a timeout would: the step's own error is raised.
 
+        Each fresh snapshot first has ``flush_captures`` (when given) store
+        what the page has fetched up to it, and the retry reads the captures
+        anew, so its ``incidental=`` yields can promote a sub-request
+        answered while the loop waited.
+
         Only the last snapshot is stored, once the loop ends either way:
         the response row keeps what the step last ran on. A failure to store
         it while the step's own error is propagating is logged, so the
@@ -897,6 +910,8 @@ class StepExecutor:
             step_name: The step's name, stored with each re-snapshot.
             auto_await_timeout: Milliseconds to keep retrying for.
             page: The live page to wait on.
+            flush_captures: Stores the page's captures as the request's
+                incidentals, or ``None`` where nothing is captured.
             staged: The flush transaction's staged writes.
             captures: The navigation's incidental captures.
             speculation_outcome: The probe outcome stored with the
@@ -1009,6 +1024,9 @@ class StepExecutor:
                         headers=_snapshot_headers(original_response.headers),
                         request=response.request,
                     )
+                    if flush_captures is not None:
+                        await flush_captures()
+                        captures = _ParentCaptures(self.db, request_id)
                     logger.info(
                         "Autowait: retrying step function with fresh DOM "
                         "snapshot"
