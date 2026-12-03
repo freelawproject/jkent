@@ -282,6 +282,9 @@ _SURPLUS_BEFORE_UNIQUE = FormCase(
 
 @given(case=strat.ragged_fill_cases())
 @example(case=_SURPLUS_BEFORE_UNIQUE)
+# A surplus value and an extra together: the extra's name has no control,
+# so it goes after the surplus value of a rendered name.
+@example(case=replace(_SURPLUS_BEFORE_UNIQUE, extras=(("x0", "z"),)))
 @_SETTINGS
 def test_ragged_fill_matches_browser(harness: Harness, case: FormCase) -> None:
     """A positional list longer or shorter than its cluster still matches.

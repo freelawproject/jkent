@@ -8,9 +8,9 @@ the rig derives everything the transports and the oracle consume:
   via ``find_form`` to reconstruct its request. Extra (non-rendered) fields are
   *not* here — that's the whole point of them.
 * ``oracle_html`` — the same form, rewritten by the rig to carry the
-  ``data=`` overrides no browser can express natively: extra fields and
-  surplus list values become ``<input type=hidden>`` elements appended before
-  ``</form>``, controls a short positional list does not reach are dropped,
+  ``data=`` overrides no browser can express natively: surplus list values
+  and extra fields become ``<input type=hidden>`` elements appended before
+  ``</form>``, in that order, controls a short positional list does not reach are dropped,
   and a missing ``<option>`` is added. A browser submitting this page is the
   oracle. With no such overrides it is just the rendered form, and the oracle
   is a plain browser; with them, the page encodes the rig's reading of
@@ -345,14 +345,16 @@ class FormCase:
     def oracle_html(self, action: str) -> str:
         """The form the oracle browser submits, with the overrides applied.
 
-        Extras are appended last so a browser submits them after the rendered
-        controls — matching where ``Form.submit`` places new override keys.
+        Override values with no control to take them become hidden inputs
+        after the rendered controls, where ``Form.submit`` places them:
+        surplus values of rendered names first, then extras, the names no
+        control carries.
         """
         body = "".join(c.render() for c in self._oracle_controls())
         hidden = [
-            *self.extras,
-            *self._unmatched_group_values(),
             *self._surplus_list_values(),
+            *self._unmatched_group_values(),
+            *self.extras,
         ]
         body += "".join(
             f'<input type="hidden" name="{_attr(n)}" value="{_attr(v)}">'
