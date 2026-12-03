@@ -2,8 +2,9 @@
 
 A ``@step(auto_await_timeout=...)`` whose query misses on the first DOM
 snapshot has the executor wait for that selector on the live page, re-snapshot,
-and run the step again. The served page adds its heading on a timer, after
-``domcontentloaded``, so the first snapshot never contains it.
+and run the step again. The served page adds its late content only once the
+server releases it, and the test releases it from inside the step's first
+run, so the first snapshot never contains it, however slow the machine.
 
 Skipped cleanly when no browser engine can launch (via the shared
 ``require_browser`` fixture in ``conftest``).
@@ -11,6 +12,7 @@ Skipped cleanly when no browser engine can launch (via the shared
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -39,31 +41,36 @@ from tests.servers import StartedServer, start_app
 if TYPE_CHECKING:
     from jkent.common.page_element import PageElement
 
-#: How long after ``domcontentloaded`` the page adds its heading.
-_LATE_MS = 1_500
+#: Polls ``/release`` until the server answers 200, then calls ``add()``.
+_RELEASE_JS = """
+document.addEventListener("DOMContentLoaded", async function poll() {
+  const response = await fetch("/release");
+  if (response.status === 200) add(); else setTimeout(poll, 50);
+});
+"""
 
 _LATE_HTML = f"""<html><body><script>
-document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
+function add() {{
   const h = document.createElement("h1");
   h.id = "late";
   h.textContent = "arrived";
   document.body.appendChild(h);
-}}, {_LATE_MS}));
-</script></body></html>"""
+}}
+{_RELEASE_JS}</script></body></html>"""
 
 _NEVER_HTML = "<html><body><p>no heading here</p></body></html>"
 
-#: One row at load, the other two after ``_LATE_MS``: a query for three
-#: already matches something, so a plain wait for the selector returns at once.
+#: One row at load, the other two on release: a query for three already
+#: matches something, so a plain wait for the selector returns at once.
 _PARTIAL_HTML = f"""<html><body><ul><li>1</li></ul><script>
-document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
+function add() {{
   for (const n of ["2", "3"]) {{
     const li = document.createElement("li");
     li.textContent = n;
     document.querySelector("ul").appendChild(li);
   }}
-}}, {_LATE_MS}));
-</script></body></html>"""
+}}
+{_RELEASE_JS}</script></body></html>"""
 
 #: (selector, min_count, max_count) the step queries.
 _HEADING = ("//h1[@id='late']", 1, 1)
@@ -72,8 +79,15 @@ _THREE_ROWS = ("//li", 3, None)
 
 def _scraper(
     auto_await_timeout: int | None,
-    query: tuple[str, int, int | None] = _HEADING,
+    query: tuple[str, int, int | None],
+    release: threading.Event,
+    runs: list[None],
 ) -> BaseScraper[dict[str, Any]]:
+    """A one-page scraper whose step counts its runs and releases the page.
+
+    The step's snapshot is already taken when the step runs, so releasing the
+    late content from inside it cannot put that content in this snapshot.
+    """
     xpath, min_count, max_count = query
 
     class _Scraper(BaseScraper[dict[str, Any]]):
@@ -92,6 +106,8 @@ def _scraper(
         def parse_page(
             self, page: PageElement
         ) -> Generator[ParsedData[dict[str, Any]], None, None]:
+            runs.append(None)
+            release.set()
             found = page.query(
                 Selector.XPath(xpath), "late content", min_count, max_count
             )
@@ -100,12 +116,16 @@ def _scraper(
     return _Scraper()
 
 
-async def _start_server(html: str) -> StartedServer:
+async def _start_server(html: str, release: threading.Event) -> StartedServer:
     async def handler(_request: web.Request) -> web.Response:
         return web.Response(status=200, body=html, content_type="text/html")
 
+    async def release_handler(_request: web.Request) -> web.Response:
+        return web.Response(status=200 if release.is_set() else 204)
+
     app = web.Application()
     app.router.add_get("/page", handler)
+    app.router.add_get("/release", release_handler)
     return await start_app(app)
 
 
@@ -117,7 +137,7 @@ def _outcome(db_path: Path) -> tuple[int, int]:
 
 
 @pytest.mark.parametrize(
-    ("html", "query", "auto_await_timeout", "results", "status"),
+    ("html", "query", "auto_await_timeout", "results", "status", "step_runs"),
     [
         pytest.param(
             _LATE_HTML,
@@ -125,6 +145,7 @@ def _outcome(db_path: Path) -> tuple[int, int]:
             10_000,
             1,
             RequestStatus.COMPLETED,
+            2,
             id="waits",
         ),
         pytest.param(
@@ -133,6 +154,7 @@ def _outcome(db_path: Path) -> tuple[int, int]:
             None,
             0,
             RequestStatus.FAILED,
+            1,
             id="no-autowait",
         ),
         pytest.param(
@@ -141,6 +163,7 @@ def _outcome(db_path: Path) -> tuple[int, int]:
             300,
             0,
             RequestStatus.FAILED,
+            1,
             id="times-out",
         ),
         pytest.param(
@@ -149,6 +172,7 @@ def _outcome(db_path: Path) -> tuple[int, int]:
             10_000,
             1,
             RequestStatus.COMPLETED,
+            2,
             id="waits-for-the-rest",
         ),
     ],
@@ -161,11 +185,14 @@ async def test_autowait_against_a_live_page(
     auto_await_timeout: int | None,
     results: int,
     status: RequestStatus,
+    step_runs: int,
 ) -> None:
-    server = await _start_server(html)
+    release = threading.Event()
+    runs: list[None] = []
+    server = await _start_server(html, release)
     try:
         db_path = tmp_path / "run.db"
-        scraper = _scraper(auto_await_timeout, query)
+        scraper = _scraper(auto_await_timeout, query, release, runs)
         scraper.base = server.base_url  # type: ignore[attr-defined]
         # No db= here: the transport adopts the run's manager, the one
         # handle every writer to the run database must share.
@@ -183,5 +210,7 @@ async def test_autowait_against_a_live_page(
             await run.aclose()
 
         assert _outcome(db_path) == (results, status.code)
+        # An autowait success is the step's second run, on a fresh snapshot.
+        assert len(runs) == step_runs
     finally:
         await server.aclose()
