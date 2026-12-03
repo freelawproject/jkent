@@ -48,8 +48,8 @@ class BrowserEngine(abc.ABC):
     """Engine-specific browser factory + lifecycle manager.
 
     The lifecycle is a template shared by every engine: :meth:`acquire`
-    enters the engine's run-scoped :meth:`_session` (a Playwright driver, a
-    virtual display), opens a context, and tears both down on exit;
+    enters the engine's run-scoped :meth:`_session` (a virtual display),
+    opens a context, and tears both down on exit;
     :meth:`restart_context` closes the dead browser and opens a fresh one
     inside the same session. Subclasses supply only :meth:`_open_context`
     and :meth:`_close_context` (plus :meth:`_session` and
