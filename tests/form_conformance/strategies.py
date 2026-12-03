@@ -53,6 +53,9 @@ single behaviour:
   overridden via ``data=``: a checkbox subset (empty included) or single
   value, a radio value, and values no box carries. Probes that the group
   submits exactly the override — rendered boxes it left out unchecked.
+* :func:`duplicate_value_group_cases` — a checkbox group in which two or
+  more boxes carry the same value, as rendered or overridden via ``data=``:
+  each value checks one box, in document order.
 * :func:`select_override_cases` — POST forms whose ``<select>`` /
   ``<select multiple>`` are overridden via ``data=``, sometimes with a value
   no option carries, which the browser transports must inject.
@@ -821,6 +824,57 @@ def group_override_cases(draw: DrawFn) -> FormCase:
     )
 
 
+@st.composite
+def duplicate_value_group_cases(draw: DrawFn) -> FormCase:
+    """A checkbox group in which several boxes carry the same value.
+
+    As rendered, every box checked submits its value, repeats included.
+    Overridden, each value the override carries checks one box carrying
+    it, the first in document order not yet checked; a value given more
+    often than boxes carry it submits the rest as hidden inputs, as a value
+    no box carries does.
+    """
+    controls, idx = _plain_controls(draw, (TEXT, HIDDEN), 0, 0, 2)
+    distinct = _tokens(draw, 1, 3)
+    shared = draw(st.sampled_from(distinct))
+    options = list(distinct)
+    for _ in range(draw(st.integers(min_value=1, max_value=2))):
+        options.insert(draw(st.integers(0, len(options))), shared)
+    group = Control(
+        kind=CHECKBOXES,
+        name=f"n{idx}",
+        elem_id=f"c{idx}",
+        options=tuple(options),
+        chosen=_subset(draw, distinct),
+        type_case=draw(_TYPE_CASES),
+    )
+    idx += 1
+    overrides: tuple[tuple[str, str | tuple[str, ...]], ...] = ()
+    if draw(st.booleans()):
+        unmatched = draw(_TOKEN.filter(lambda t: t not in distinct))
+        wanted = tuple(
+            draw(
+                st.lists(
+                    st.sampled_from([*options, unmatched]),
+                    max_size=len(options) + 1,
+                )
+            )
+        )
+        overrides = (
+            (
+                group.name,
+                wanted[0]
+                if len(wanted) == 1 and draw(st.booleans())
+                else wanted,
+            ),
+        )
+    controls = list(draw(st.permutations([*controls, group])))
+    controls.append(_single_submit(draw, idx))
+    return FormCase(
+        method="POST", controls=tuple(controls), group_overrides=overrides
+    )
+
+
 def _select_override(draw: DrawFn, select: Control) -> str | tuple[str, ...]:
     """An override for *select*: one value, or for a multi-select any subset
     of its options (``()`` deselects all) as a list in any order or a lone
@@ -932,6 +986,7 @@ def wild_name_cases(draw: DrawFn) -> FormCase:
             default_submitter_cases(),
             buttonless_cases(),
             group_override_cases(),
+            duplicate_value_group_cases(),
             select_override_cases(),
         )
     )

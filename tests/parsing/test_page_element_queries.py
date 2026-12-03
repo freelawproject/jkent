@@ -780,6 +780,14 @@ _OVERRIDE_CASES: list[tuple[str, str, _Overrides, list[tuple[str, Any]]]] = [
         [("t", "a"), ("after", "x")],
     ),
     (
+        "a value given more often than boxes carry it leaves the rest over",
+        '<input name="t" type="checkbox" value="a"/>'
+        '<input name="t" type="checkbox" value="b" checked/>'
+        '<input name="t" type="checkbox" value="a"/>' + _AFTER,
+        {"t": ["a", "a", "a"]},
+        [("t", "a"), ("t", "a"), ("after", "x"), ("t", "a")],
+    ),
+    (
         "an unchecked radio takes its value in place",
         '<input name="r" type="radio" value="a" checked/>'
         '<input name="r" type="radio" value="b"/>' + _AFTER,

@@ -500,13 +500,20 @@ class FormCase:
         return (value,) if isinstance(value, str) else value
 
     def _unmatched_group_values(self) -> list[tuple[str, str]]:
-        """Group-override values no rendered box carries, as (name, value)."""
-        return [
-            (name, v)
-            for name, value in self.group_overrides
-            for v in self._wanted(value)
-            if v not in self._group(name).options
-        ]
+        """Group-override values no rendered box takes, as (name, value).
+
+        Each value takes one box carrying it, so a value given more often
+        than boxes carry it is left over that many times.
+        """
+        out: list[tuple[str, str]] = []
+        for name, value in self.group_overrides:
+            boxes = list(self._group(name).options)
+            for v in self._wanted(value):
+                if v in boxes:
+                    boxes.remove(v)
+                else:
+                    out.append((name, v))
+        return out
 
     def overrides(self) -> dict[str | Selector, str | list[str | None]]:
         """The ``data=`` dict for ``Form.submit`` (fills, overrides, extras)."""
@@ -601,17 +608,20 @@ class FormCase:
     def native_checks(self) -> list[tuple[str, Kind, bool]]:
         """``(selector, kind, checked)`` for every box in an overridden group.
 
-        The oracle sets each box to whether its value is one the override
-        submits; boxes of groups without an override are left as rendered.
+        Each value the override submits checks one box carrying it, the
+        first in document order not yet checked, so a value given once
+        checks one of two boxes carrying it; the rest are unchecked. Boxes
+        of groups without an override are left as rendered.
         """
         out: list[tuple[str, Kind, bool]] = []
         for name, value in self.group_overrides:
             group = self._group(name)
-            wanted = self._wanted(value)
+            wanted = list(self._wanted(value))
             for j, option in enumerate(group.options):
-                out.append(
-                    (f"#{group.elem_id}_{j}", group.kind, option in wanted)
-                )
+                checked = option in wanted
+                if checked:
+                    wanted.remove(option)
+                out.append((f"#{group.elem_id}_{j}", group.kind, checked))
         return out
 
     def native_fills(self) -> list[tuple[str, str]]:
