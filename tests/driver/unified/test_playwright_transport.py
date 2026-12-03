@@ -3261,6 +3261,40 @@ async def test_acquire_transient_when_restart_cannot_rebuild() -> None:
         await t._new_page()
 
 
+@pytest.mark.parametrize(
+    "launch_error",
+    [
+        PlaywrightTimeoutError("Timeout 180000ms exceeded"),
+        PlaywrightError("Browser closed"),
+    ],
+)
+async def test_acquire_transient_when_the_relaunch_fails(
+    launch_error: Exception,
+) -> None:
+    """A replacement browser that fails to launch is a crash to retry."""
+
+    class _AlwaysDeadContext:
+        async def new_page(self) -> object:
+            raise Exception("Connection closed")
+
+    class _FailingRelaunchTransport(PlaywrightTransport):
+        def __init__(self) -> None:
+            super().__init__(_Scraper())
+            self._context = _AlwaysDeadContext()  # type: ignore[assignment]
+
+        @override
+        async def _rebuild_context(self) -> None:
+            raise launch_error
+
+    t = _FailingRelaunchTransport()
+    with pytest.raises(TransientException) as excinfo:
+        await t._new_page()
+    assert excinfo.value.kind is TransientKind.BROWSER_CRASH
+    assert excinfo.value.__cause__ is launch_error
+    # Not rebuilt, so the retry's acquire restarts again.
+    assert t.generation == 0
+
+
 # --- Crash recovery (browser-gated) ---------------------------------------
 
 

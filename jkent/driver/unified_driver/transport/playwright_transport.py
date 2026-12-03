@@ -600,9 +600,10 @@ class PlaywrightTransport(Transport[WorkerPage]):
             if not self.should_restart(exc):
                 raise
         # The connection is dead. Rebuild the engine once (single-flight),
-        # then retry on the freshly-restarted context.
-        await self.restart(seen_generation)
+        # then retry on the freshly-restarted context. A relaunch that fails
+        # (a launch timeout, a browser that dies on start) is the same crash.
         try:
+            await self.restart(seen_generation)
             return await self._require_context().new_page()
         except TransientException:
             raise
