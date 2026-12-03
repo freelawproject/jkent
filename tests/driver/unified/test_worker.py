@@ -1226,6 +1226,53 @@ async def test_preresolved_completion_counts_toward_compactor() -> None:
     assert compactor.records == 1
 
 
+@dataclass
+class _StoredErrorStorage(RecordingStorage):
+    async def load_preresolved_response(
+        self, request_id: int, request: Request
+    ) -> Response | None:
+        return replace(_make_response(request), status_code=503)
+
+
+async def test_preresolved_response_the_classifier_rejects_is_failed() -> None:
+    """A captured 503 fails its row: no step, no retry of the same body.
+
+    It is not breaker evidence either way: the capture says nothing about
+    the server now.
+    """
+    queue = _PreresolvedQueue()
+    queue.put(1)
+    storage = _StoredErrorStorage()
+    executor = RecordingExecutor()
+    sink = RecordingSink()
+    breaker = SpyCircuitBreaker()
+    worker = PoolWorker(
+        1,
+        _collabs(
+            queue=queue,
+            transport=AdapterTransport(),
+            rate_limiter=NoopRateLimiter(),
+            executor=executor,
+            storage=storage,
+            stop_event=asyncio.Event(),
+            scraper=StubScraper(),
+            error_sink=sink,
+            circuit_breaker=breaker,
+        ),
+    )
+
+    await worker.run()
+
+    assert executor.completed == []
+    assert storage.retried == []
+    assert storage.stored == []
+    assert sink.failed_ids == [1]
+    exc = sink.failed[0][1]
+    assert isinstance(exc, PersistentHTTPResponseException)
+    assert exc.status_code == 503
+    assert breaker.log == []
+
+
 async def test_archive_request_does_not_count_toward_compactor() -> None:
     """An archive request must NOT bump the compactor.
 
