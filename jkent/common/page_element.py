@@ -621,6 +621,35 @@ class Form:
             )
         return slots
 
+    def _field_data(
+        self,
+        overrides: Mapping[str, str | list[str | None] | FieldResolver],
+        submit_string: str | None,
+    ) -> FieldData:
+        """The pairs the form submits with ``overrides`` laid over it.
+
+        Without a ``submit_selector``, overrides that set
+        ``__EVENTTARGET`` are an ASP.NET postback, which the browser
+        transports fire with a bare ``form.submit()``: no submitter, so no
+        submit control's pair, since ASP.NET would take any button's pair
+        for the event. Set through a resolver, the target is only known
+        once its result is, so until then it counts as set.
+
+        Args:
+            overrides: The caller's overrides by plain field name.
+            submit_string: The engine-prefixed ``submit_selector``, if any.
+
+        Returns:
+            The merged pairs, in the order the HTTP transport posts them.
+        """
+        posts_back = submit_string is None and _sets_event_target(
+            _merge_overrides(self._slots(None), overrides)
+        )
+        activated_submit = (
+            None if posts_back else self._activated_submit(submit_string)
+        )
+        return _merge_overrides(self._slots(activated_submit), overrides)
+
     def submit(
         self,
         data: Mapping[str | Selector, str | list[str | None] | FieldResolver]
@@ -677,36 +706,26 @@ class Form:
             _normalize_selector_key(key): override
             for key, override in (data or {}).items()
         }
-        # An ``__EVENTTARGET`` postback with no ``submit_selector`` is a
-        # bare ``form.submit()`` in the browser transports, which sends no
-        # submitter; ASP.NET would take any button's pair for the event.
-        posts_back = submit_string is None and _sets_event_target(
-            _merge_overrides(self._slots(None), by_name)
-        )
-        activated_submit = (
-            None if posts_back else self._activated_submit(submit_string)
-        )
-        slots = self._slots(activated_submit)
 
         def merge(resolved: Mapping[int, FieldValue]) -> FieldData:
-            return _merge_overrides(
-                slots,
+            return self._field_data(
                 {
                     name: _resolved(resolved[id(override)])
                     if callable(override)
                     else override
                     for name, override in by_name.items()
                 },
+                submit_string,
             )
 
-        field_data = _merge_overrides(
-            slots,
+        field_data = self._field_data(
             {
                 name: FormPlaceholder(override, merge)
                 if callable(override)
                 else override
                 for name, override in by_name.items()
             },
+            submit_string,
         )
 
         # Create request based on method
