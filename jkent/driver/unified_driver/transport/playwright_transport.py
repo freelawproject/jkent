@@ -756,7 +756,9 @@ class PlaywrightTransport(Transport[WorkerPage]):
         timeout_ms = self._timeout_ms(request.request.timeout)
         goto_kwargs: dict[str, Any] = {"timeout": timeout_ms}
 
-        remove_headers = await self._apply_request_headers(page, request)
+        # Left on until the page is reset for the next request: the step's
+        # autowait keeps using it.
+        handle.end_request = await self._apply_request_headers(page, request)
 
         # Capture a navigation/await timeout but keep going to snapshot the
         # (partial) DOM below, for debugging.
@@ -881,7 +883,6 @@ class PlaywrightTransport(Transport[WorkerPage]):
             timeout_error = exc
         finally:
             page.remove_listener("response", _on_response)
-            await remove_headers()
         if len(documents) > prior_documents:
             nav_status = documents[-1].status
         if timeout_error is not None:

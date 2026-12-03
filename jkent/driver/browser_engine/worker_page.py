@@ -22,7 +22,7 @@ from jkent.driver.database_engine.sql_manager import IncidentalCapture
 from jkent.driver.handles import WorkerHandle
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Iterator, Mapping
 
     from playwright.async_api import Page, Request, Response, Route
 
@@ -170,6 +170,11 @@ class WorkerPage(WorkerHandle):
         # led to. Each stays unrecorded after the pause ends: the parent's
         # sub-requests outlive staging, which returns at domcontentloaded.
         self._uncaptured: set[Request] = set()
+        #: Undoes what the transport put on the page for its current request
+        #: (the request's header route). Awaited when the page is reset for
+        #: the next one, not when the resolve returns: the step's autowait
+        #: keeps using the page, and its late fetches are the request's too.
+        self.end_request: Callable[[], Awaitable[None]] | None = None
         self._register_network_listeners()
 
     def _will_block(self, resource_type: str, url: str) -> bool:
@@ -365,6 +370,9 @@ class WorkerPage(WorkerHandle):
     async def reset_for_reuse(self) -> None:
         """Lightweight cleanup between requests."""
         self.uses += 1
+        end_request, self.end_request = self.end_request, None
+        if end_request is not None:
+            await end_request()
         # Clear before navigation to discard stale events from the prior
         # page's in-flight sub-resources that may land during the goto.
         self.clear_request_state()

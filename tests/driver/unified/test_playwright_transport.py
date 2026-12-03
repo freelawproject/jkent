@@ -2384,6 +2384,51 @@ async def test_request_headers_end_with_their_request(
     assert seen == ["1", "jkent"]
 
 
+async def test_request_headers_last_while_the_step_waits_on_the_page(
+    headered_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    serve_routes: ServeRoutes,
+) -> None:
+    """A fetch the page starts after the resolve (autowait) gets them too.
+
+    The step's autowait keeps using the resolved page, so its route stays
+    until the page is reset for the next request, which removes it.
+    """
+    seen: list[str | None] = []
+
+    async def late(request: web.Request) -> web.Response:
+        seen.append(request.headers.get("X-Court-Client"))
+        return web.Response(text="{}", content_type="application/json")
+
+    base = await serve_routes(
+        {
+            "/page": _recording(
+                {}, "own", "<html><body><p id='done'></p></body></html>"
+            ),
+            "/late.json": late,
+        }
+    )
+    url = f"{base}/page"
+    late_fetch = "fetch('/late.json').then(r => r.status)"
+
+    await _resolve_url(
+        headered_transport,
+        memory_session_factory,
+        url,
+        headers={"x-court-client": "1"},
+    )
+    handle = headered_transport._handles[0]
+    await handle.page.evaluate(late_fetch)
+
+    # Reused: the reset leaves the page on about:blank, so go back to the
+    # origin around the transport (no route of its own) to fetch from it.
+    assert await headered_transport.acquire(0) is handle
+    await handle.page.goto(url)
+    await handle.page.evaluate(late_fetch)
+
+    assert seen == ["1", None]
+
+
 async def test_archive_download_carries_scraper_headers(
     headered_transport: PlaywrightTransport,
     memory_session_factory: async_sessionmaker[AsyncSession],
