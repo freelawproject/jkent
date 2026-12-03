@@ -470,8 +470,9 @@ async def fill_repeated_field(
 
     A name's positions are the controls ``Form.submit`` counts for it: its
     enabled ``name=`` controls in document order, less the buttons, which
-    send nothing unless one is ``submitter``. A ``<select multiple>`` selects
-    all matching options at once; a name carried only by radios/checkboxes
+    send nothing unless one is ``submitter``. A ``<select multiple>`` first
+    among them selects all matching options at once, and the name's other
+    controls are withheld; a name carried only by radios/checkboxes
     is set to exactly ``values``. The fallback assigns each value
     positionally: a lone text/hidden input or ``<select>``, repeated ones,
     and a name mixing boxes with other controls, where only a checked box
@@ -501,7 +502,12 @@ async def fill_repeated_field(
         return
     first, first_kind = controls[0]
     if first_kind == "select-multiple":
+        # The select submits every value, so the name's other controls
+        # must submit none: left alone, a cleared override still posted a
+        # same-named hidden input's value the HTTP transport does not.
         await select_values(first, str_values, timeout_ms=timeout_ms)
+        for element, _ in controls[1:]:
+            await element.evaluate(_WITHHOLD, submitter)
         return
     if all(kind in ("checked", "unchecked") for _, kind in controls):
         await set_checked_group(form, name, str_values)

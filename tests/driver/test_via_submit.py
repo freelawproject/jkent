@@ -571,6 +571,41 @@ class TestSubmitsWhatHttpPosts:
 
         assert browser == http == expected
 
+    @pytest.mark.parametrize(
+        ("data", "expected"),
+        [
+            ({"x": []}, "go=1"),
+            ({"x": ["c"]}, "x=c&go=1"),
+            ({"x": ["b", "c"]}, "x=b&x=c&go=1"),
+        ],
+        ids=["cleared", "one value", "two values"],
+    )
+    async def test_an_override_on_a_multi_select_name(
+        self,
+        page: Page,
+        data: Mapping[str | Selector, str | list[str | None]],
+        expected: str,
+    ) -> None:
+        """A multi-select's values leave none for its name's other controls.
+
+        The select took every value and the fill stopped there, so a
+        same-named hidden input after it still posted its own value: a
+        cleared filter the HTTP transport sends no ``x`` for still sent one.
+        """
+        http, browser = await self._bodies(
+            page,
+            "<form method='post' action='/target'>"
+            "<select multiple name='x'>"
+            "<option value='a' selected>a</option>"
+            "<option value='b'>b</option>"
+            "<option value='c'>c</option></select>"
+            "<input type='hidden' name='x' value='z'>"
+            "<button name='go' value='1'>Go</button></form>",
+            data,
+        )
+
+        assert browser == http == expected
+
 
 #: Each forwarded call: method name, positional and keyword arguments.
 _Calls = list[tuple[str, tuple[Any, ...], dict[str, Any]]]
