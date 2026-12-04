@@ -161,15 +161,15 @@ _POST_BACK = "(form) => HTMLFormElement.prototype.submit.call(form)"
 
 #: The form's first submit control, as ``Form.submit`` picks one when no
 #: ``submit_selector`` is given: a ``<button>`` with no ``type`` is a submit
-#: button, and an ``<input type=image>`` submits too. A ``disabled``
-#: attribute rules a control out, as it does in ``find_form``; ``:disabled``
-#: would also rule out a control in a disabled ``<fieldset>``, which
-#: ``find_form`` keeps.
+#: button, and an ``<input type=image>`` submits too. ``:disabled`` rules a
+#: control out, as ``find_form`` does: its own ``disabled`` attribute, or a
+#: disabled ``<fieldset>`` it sits in outside that fieldset's first
+#: ``<legend>``.
 _DEFAULT_SUBMITTER = (
-    "button:not([type]):not([disabled]), "
-    "button[type=submit]:not([disabled]), "
-    "input[type=submit]:not([disabled]), "
-    "input[type=image]:not([disabled])"
+    "button:not([type]):not(:disabled), "
+    "button[type=submit]:not(:disabled), "
+    "input[type=submit]:not(:disabled), "
+    "input[type=image]:not(:disabled)"
 )
 
 
@@ -454,9 +454,11 @@ async def fill_repeated_field(
     A name's positions are the controls ``Form.submit`` counts for it: its
     enabled ``name=`` controls in document order, less the buttons, which
     send nothing unless one is ``submitter``. A ``<select multiple>`` first
-    among them selects all matching options at once, and the name's other
-    controls are withheld; a name carried only by radios/checkboxes
-    is set to exactly ``values``. The fallback assigns each value
+    among them selects all matching options at once: several sharing the
+    name and nothing else each select their share (see
+    :func:`_select_shares`), and otherwise the first takes every value and
+    the name's other controls are withheld; a name carried only by
+    radios/checkboxes is set to exactly ``values``. The fallback assigns each value
     positionally: a lone text/hidden input or ``<select>``, repeated ones,
     and a name mixing boxes with other controls, where only a checked box
     holds a position (an unchecked one submits nothing). Values are
@@ -485,12 +487,18 @@ async def fill_repeated_field(
         return
     first, first_kind = controls[0]
     if first_kind == "select-multiple":
-        # The select submits every value, so the name's other controls
-        # must submit none: left alone, a cleared override still posted a
-        # same-named hidden input's value the HTTP transport does not.
-        await select_values(first, str_values)
-        for element, _ in controls[1:]:
-            await element.evaluate(_WITHHOLD, submitter)
+        selects = [el for el, kind in controls if kind == "select-multiple"]
+        if len(selects) < len(controls):
+            # The select submits every value, so the name's other controls
+            # must submit none: left alone, a cleared override still posted
+            # a same-named hidden input's value the HTTP transport does not.
+            await select_values(first, str_values)
+            for element, _ in controls[1:]:
+                await element.evaluate(_WITHHOLD, submitter)
+            return
+        shares = await _select_shares(selects, str_values)
+        for select, share in zip(selects, shares):
+            await select_values(select, share)
         return
     if all(kind in ("checked", "unchecked") for _, kind in controls):
         await set_checked_group(form, name, str_values)
@@ -515,6 +523,37 @@ async def fill_repeated_field(
     # not, and blanking them would post an empty one.
     for element, _ in controls[len(str_values) :]:
         await element.evaluate(_WITHHOLD, submitter)
+
+
+#: A ``<select>``'s options as ``[value, rendered selected]``.
+_OPTIONS = (
+    "(el) => Array.from(el.options, (o) => [o.value, o.defaultSelected])"
+)
+
+
+async def _select_shares(
+    selects: Sequence[ElementHandle], values: Sequence[str]
+) -> list[list[str]]:
+    """The values each same-named ``<select multiple>`` selects.
+
+    As ``Form.submit`` places them: each value selects one option carrying
+    it, one rendered selected if any is, else the first in document order,
+    and a value no option carries goes to the first select.
+
+    Returns:
+        One list of values per select, in ``selects`` order.
+    """
+    options = [await select.evaluate(_OPTIONS) for select in selects]
+    wanted = list(dict.fromkeys(values))
+    shares: list[list[str]] = [[] for _ in selects]
+    for rendered in (True, False):
+        for share, carried in zip(shares, options):
+            for value, selected in carried:
+                if selected == rendered and value in wanted:
+                    wanted.remove(value)
+                    share.append(value)
+    shares[0].extend(wanted)
+    return shares
 
 
 #: How a ``name=`` element takes a position among its name's values, or
@@ -581,11 +620,11 @@ def _named(name: str) -> str:
 
 
 def _enabled(name: str) -> str:
-    """The ``name=`` controls ``find_form`` collects: no ``disabled`` attribute.
+    """The ``name=`` controls ``find_form`` collects: none ``:disabled``.
 
     A disabled control never submits, so ``Form.submit`` gives it no
-    position among a name's values. The attribute, not ``:disabled``: a
-    control in a disabled ``<fieldset>`` is one ``find_form`` keeps.
+    position among a name's values. ``:disabled`` is the browser's own
+    rule, a disabled ``<fieldset>`` included, which ``find_form`` follows.
 
     Args:
         name: The field name to match.
@@ -593,7 +632,7 @@ def _enabled(name: str) -> str:
     Returns:
         The selector, for ``query_selector_all`` on the form.
     """
-    return f"{_named(name)}:not([disabled])"
+    return f"{_named(name)}:not(:disabled)"
 
 
 _SELECT_VALUES = """(el, values) => {
@@ -634,7 +673,7 @@ _SET_CHECKED_GROUP = """(form, args) => {
     const boxes = Array.from(form.elements).filter(
         (el) => el.name === args.name
             && (el.type === "radio" || el.type === "checkbox")
-            && !el.hasAttribute("disabled")
+            && !el.matches(":disabled")
     );
     const wanted = [...args.values];
     for (const el of boxes) {

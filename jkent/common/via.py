@@ -11,7 +11,7 @@ A leaf: imports only :mod:`jkent.common.selectors`.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Annotated, Literal
 
 from pydantic import BaseModel as PydanticBaseModel
@@ -23,6 +23,7 @@ __all__ = [
     "FieldData",
     "FieldResolver",
     "FieldValue",
+    "FormPlaceholder",
     "Via",
     "ViaFormSubmit",
     "ViaLink",
@@ -82,6 +83,43 @@ FieldResolver = Callable[[], Awaitable[FieldValue]]
 #: return one); an empty list submits nothing, but still says the name was
 #: overridden, so the browser transport clears its rendered controls.
 FieldData = list[tuple[str, FieldValue | FieldResolver]]
+
+
+class FormPlaceholder:
+    """A :data:`FieldResolver` as ``Form.submit`` places it in its pairs.
+
+    Which boxes, options or controls an override's values take, and where
+    they submit, depends on the values, so ``Form.submit`` cannot lay out a
+    resolver's until it has one. It stands the placeholder in at the name's
+    first control, and :meth:`Request.resolve_deferred_fields` replaces
+    the pairs with :attr:`merge`'s, laid out with the result as the value
+    itself would be. A resolver a caller put in pairs of their own is not
+    wrapped, and its result replaces each pair it fills.
+
+    Attributes:
+        resolver: The caller's resolver.
+        merge: The form's pairs, given every resolver's result by the
+            resolver's ``id``.
+    """
+
+    __slots__ = ("merge", "resolver")
+
+    def __init__(
+        self,
+        resolver: FieldResolver,
+        merge: Callable[[Mapping[int, FieldValue]], FieldData],
+    ) -> None:
+        """Wrap ``resolver``, whose form's pairs ``merge`` lays out."""
+        self.resolver = resolver
+        self.merge = merge
+
+    def __call__(self) -> Awaitable[FieldValue]:
+        """Call the wrapped resolver.
+
+        Returns:
+            What the resolver returns.
+        """
+        return self.resolver()
 
 
 class ViaFormSubmit(_ViaBase):
