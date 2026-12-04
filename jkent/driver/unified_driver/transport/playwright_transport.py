@@ -68,6 +68,8 @@ from jkent.driver.browser_engine.engines import (
     PlaywrightEngine,
 )
 from jkent.driver.browser_engine.worker_page import (
+    CachedResponse,
+    SubRequestLookup,
     WorkerPage,
     serve_cached_parent,
 )
@@ -1014,6 +1016,11 @@ class PlaywrightTransport(Transport[WorkerPage]):
     ) -> bool:
         """Serve the parent's cached response into the tab via route intercept.
 
+        The sub-requests the staged page re-fires are answered from the
+        parent's stored incidentals where one matches
+        (:meth:`_parent_sub_requests`), so staging fetches live only what
+        the parent's own navigation did not store.
+
         ``timeout_ms`` (the navigating request's timeout) bounds the staging
         goto; ``None`` leaves Playwright's default in place.
 
@@ -1046,8 +1053,72 @@ class PlaywrightTransport(Transport[WorkerPage]):
             headers=headers,
             status=parent.response_status_code,
             timeout_ms=timeout_ms,
+            sub_requests=await self._parent_sub_requests(parent_request_id),
         )
         return True
+
+    async def _parent_sub_requests(
+        self, parent_request_id: int
+    ) -> SubRequestLookup:
+        """Answer a staged parent's sub-requests from its stored incidentals.
+
+        A request matches the captures with its method and URL that were
+        answered with a stored body; among several, the one that sent the
+        same request body. When none did, the earliest, but only if they all
+        sent the same body: then they were one request whose body varies
+        from load to load (a nonce, a timestamp), and this is it again.
+        Captures that sent different bodies were different requests, and
+        which of them this one is cannot be told. A capture answers once, so
+        a request the parent made twice replays its answers in order. No
+        match (no capture, only failed or bodyless ones, all already used, or
+        no telling which) is ``None``: the network. The rows are read here,
+        once per staging; a body only when it is served.
+
+        Args:
+            parent_request_id: The parent whose captures answer.
+
+        Returns:
+            The lookup :func:`serve_cached_parent` consults.
+        """
+        db = self._db
+        assert db is not None
+        # (capture id, status, storage id) by (method, URL), capture order;
+        # a match is removed when it answers.
+        candidates: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
+        for rec in await db.get_incidental_requests(parent_request_id):
+            if rec.storage_id is not None and rec.status_code is not None:
+                candidates.setdefault((rec.method, rec.url), []).append(
+                    (rec.id, rec.status_code, rec.storage_id)
+                )
+        sent = await db.get_incidental_request_bodies(parent_request_id)
+
+        async def lookup(
+            method: str, url: str, body: bytes | None
+        ) -> CachedResponse | None:
+            matches = candidates.get((method, url))
+            if not matches:
+                return None
+            match = next((m for m in matches if sent.get(m[0]) == body), None)
+            if match is None:
+                if len({sent.get(m[0]) for m in matches}) > 1:
+                    return None
+                match = matches[0]
+            matches.remove(match)
+            _, status, storage_id = match
+            storage = (
+                await db.get_incidental_request_storages([storage_id])
+            ).get(storage_id)
+            if storage is None or storage.content_compressed is None:
+                return None
+            return CachedResponse(
+                status=status,
+                headers=json.loads(storage.response_headers_json or "{}"),
+                body=await db.decompress_response(
+                    storage.content_compressed, storage.compression_dict_id
+                ),
+            )
+
+        return lookup
 
     async def _race_await_lists(
         self,

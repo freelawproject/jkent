@@ -13,7 +13,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from jkent.driver.browser_engine.worker_page import serve_cached_parent
+from jkent.driver.browser_engine.worker_page import (
+    CachedResponse,
+    serve_cached_parent,
+)
 
 URL = "https://example.gov/target"
 
@@ -39,6 +42,38 @@ async def test_cached_parent_route_is_one_shot_and_removed_on_failure() -> (
     (route_call,) = page.route.await_args_list
     assert route_call.kwargs.get("times") == 1
     page.unroute.assert_awaited_once_with(URL, route_call.args[1])
+
+
+async def test_sub_request_route_is_removed_on_failure() -> None:
+    """The stored-incidental route ends with staging, failed or not.
+
+    Left behind, it would answer the child's own requests from the
+    parent's captures.
+    """
+    page = MagicMock()
+    page.route = AsyncMock()
+    page.unroute = AsyncMock()
+    page.goto = AsyncMock(side_effect=PlaywrightTimeoutError("staging"))
+
+    async def lookup(
+        _method: str, _url: str, _body: bytes | None
+    ) -> CachedResponse | None:
+        return None
+
+    with pytest.raises(PlaywrightTimeoutError):
+        await serve_cached_parent(
+            page,
+            url=URL,
+            body=b"<html></html>",
+            headers={},
+            status=200,
+            sub_requests=lookup,
+        )
+
+    routed = {(c.args[0], c.args[1]) for c in page.route.await_args_list}
+    unrouted = {(c.args[0], c.args[1]) for c in page.unroute.await_args_list}
+    assert len(routed) == 2
+    assert unrouted == routed
 
 
 async def test_content_type_defaults_to_html_when_absent() -> None:
