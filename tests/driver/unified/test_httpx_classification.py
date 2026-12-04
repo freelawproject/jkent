@@ -33,6 +33,7 @@ import asyncio
 import contextlib
 import pathlib
 import socket
+import ssl
 from collections.abc import AsyncIterator, Mapping
 from typing import Any, Literal, cast
 
@@ -63,7 +64,7 @@ from jkent.data_types import (
 )
 from jkent.driver.unified_driver import HttpxTransport, QueuedRequest
 from tests.httpx_mock import mocked_httpx_transport
-from tests.servers import start_app, status_app
+from tests.servers import self_signed_cert, start_app, status_app
 
 _SUCCESS = [200, 201, 202, 203]
 _TRANSIENT = [408, 425, 429, 502, 503, 504]
@@ -267,6 +268,81 @@ async def test_a_network_failure_is_transient(failure: str) -> None:
     assert excinfo.value.kind is TransientKind.NETWORK
     assert excinfo.value.url == url
     assert isinstance(excinfo.value.__cause__, httpx2.TransportError)
+
+
+def _cert_chain(exc: BaseException) -> list[type[BaseException]]:
+    """The types along ``exc``'s cause (else context) chain, ``exc`` first."""
+    chain: list[type[BaseException]] = []
+    cur: BaseException | None = exc
+    while cur is not None:
+        chain.append(type(cur))
+        cur = cur.__cause__ or cur.__context__
+    return chain
+
+
+@pytest.mark.parametrize("path", ["resolve", "archive"])
+@pytest.mark.parametrize(
+    "trusted", [False, True], ids=["untrusted", "wrong-host"]
+)
+async def test_a_certificate_that_fails_verification_is_permanent(
+    tmp_path: pathlib.Path, trusted: bool, path: str
+) -> None:
+    """A certificate the request's verification rejects fails it on the
+    first attempt: a retry meets the same certificate. The browser fails
+    the same server permanently too (``test_playwright_transport``'s
+    ``test_resolve_fails_a_self_signed_certificate_permanently``).
+
+    ``trusted`` trusts the certificate itself, which names only
+    ``localhost``, so verification fails on the host instead."""
+    server = await start_app(
+        status_app(200, b"ok"), ssl_context=self_signed_cert(tmp_path)
+    )
+    verify = str(tmp_path / "cert.pem") if trusted else True
+    queued = QueuedRequest(
+        request=Request(
+            request=HTTPRequestParams(
+                method=HttpMethod.GET,
+                url=f"{server.base_url}/r",
+                verify=verify,
+            ),
+            step="parse",
+        ),
+        request_id=1,
+    )
+    transport = HttpxTransport(scraper=BaseScraper)
+    await transport.open()
+    try:
+        handle = await transport.acquire(0)
+        with pytest.raises(ScraperConfigError, match="certificate") as excinfo:
+            if path == "resolve":
+                await transport.resolve(handle, queued)
+            else:
+                stream = await transport.resolve_archive(handle, queued)
+                await transport.finish_archiving(stream)
+    finally:
+        await transport.aclose()
+        await server.aclose()
+
+    assert ssl.SSLCertVerificationError in _cert_chain(excinfo.value)
+
+
+async def test_a_tls_handshake_hang_up_is_still_a_network_transient() -> None:
+    """Only a certificate verdict is permanent: a server that hangs up
+    mid-handshake is the network's, retried like any other."""
+    async with _hang_up_url() as url:
+        transport = HttpxTransport(scraper=BaseScraper)
+        await transport.open()
+        try:
+            handle = await transport.acquire(0)
+            with pytest.raises(TransientException) as excinfo:
+                await transport.resolve(
+                    handle, _get(url.replace("http://", "https://"))
+                )
+        finally:
+            await transport.aclose()
+
+    assert excinfo.value.kind is TransientKind.NETWORK
+    assert isinstance(excinfo.value.__cause__, httpx2.ConnectError)
 
 
 @contextlib.asynccontextmanager
