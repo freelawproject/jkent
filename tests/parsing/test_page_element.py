@@ -69,7 +69,10 @@ def test_form_submit_post():
     assert isinstance(request.via, ViaFormSubmit)
     assert request.via.form_selector.value == "//form[@id='login']"
     assert request.via.form_selector.grammar == "xpath"
-    assert request.via.field_data == {"username": "john", "password": "secret"}
+    assert request.via.field_data == [
+        ("username", "john"),
+        ("password", "secret"),
+    ]
 
 
 def test_form_submit_with_overrides():
@@ -90,10 +93,10 @@ def test_form_submit_with_overrides():
     assert request.via is not None
     assert isinstance(request.via, ViaFormSubmit)
     # Override should take precedence
-    assert request.via.field_data == {
-        "username": "john",
-        "password": "newsecret",
-    }
+    assert request.via.field_data == [
+        ("username", "john"),
+        ("password", "newsecret"),
+    ]
 
 
 def test_form_submit_with_submit_selector():
@@ -142,7 +145,7 @@ def test_form_submit_with_css_submit_selector():
     assert isinstance(request.via, ViaFormSubmit)
     # Only the activated submit control's name/value is sent — the predicate in
     # the CSS selector must resolve to btnFind, not the first submit (btnCancel).
-    assert request.via.field_data == {"q": "term", "btnFind": "Find"}
+    assert request.via.field_data == [("q", "term"), ("btnFind", "Find")]
     # Stored grammar-tagged so the Playwright transport resolves it unambiguously.
     assert request.via.submit_selector == "css=input[name='btnFind']"
 
@@ -167,7 +170,7 @@ def test_form_submit_with_xpath_submit_selector_object():
     )
 
     assert isinstance(request.via, ViaFormSubmit)
-    assert request.via.field_data == {"q": "term", "btnFind": "Find"}
+    assert request.via.field_data == [("q", "term"), ("btnFind", "Find")]
     assert request.via.submit_selector == "xpath=//input[@name='btnFind']"
 
 
@@ -197,10 +200,40 @@ def test_form_submit_with_selector_wrapped_data_keys():
     )
 
     assert isinstance(request.via, ViaFormSubmit)
-    assert request.via.field_data == {
-        "ctl00$cphMain$tbPartyNames": "query",
-        "ctl00$cphMain$ddlFindParty": "FindOR",
-    }
+    assert request.via.field_data == [
+        ("ctl00$cphMain$tbPartyNames", "query"),
+        ("ctl00$cphMain$ddlFindParty", "FindOR"),
+    ]
+
+
+@pytest.mark.parametrize("method", ["POST", "GET"])
+def test_form_submit_keeps_repeated_names_in_document_order(method: str):
+    """A name repeated around another field is submitted where each one sits.
+
+    A browser posts ``d0=a&n1=x&d0=b``; accumulating by name would hoist the
+    second ``d0`` up to the first and post ``d0=a&d0=b&n1=x``.
+    """
+    form = Form(
+        action="https://example.com/search",
+        method=method,
+        fields=[
+            FormField(name="d0", field_type="text", value="a"),
+            FormField(name="n1", field_type="text", value="x"),
+            FormField(name="d0", field_type="text", value="b"),
+            FormField(name="s0", field_type="submit", value="go"),
+        ],
+        selector=Selector.XPath("//form"),
+    )
+
+    request = form.submit(step="test")
+
+    expected = [("d0", "a"), ("n1", "x"), ("d0", "b"), ("s0", "go")]
+    assert isinstance(request.via, ViaFormSubmit)
+    assert request.via.field_data == expected
+    payload = (
+        request.request.data if method == "POST" else request.request.params
+    )
+    assert payload == expected
 
 
 def test_link_follow():

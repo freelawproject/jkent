@@ -796,7 +796,7 @@ class Request:
             elif isinstance(payload, list):
                 values.extend(pair[1] for pair in payload)
         if isinstance(self.via, ViaFormSubmit):
-            values.extend(self.via.field_data.values())
+            values.extend(pair[1] for pair in self.via.field_data)
 
         pending = {id(value): value for value in values if callable(value)}
         if not pending:
@@ -848,7 +848,7 @@ class Request:
             # A via is a pydantic model, not a dataclass — model_copy is its
             # frozen-safe `replace`.
             new_via = new_via.model_copy(
-                update={"field_data": substitute(new_via.field_data)}
+                update={"field_data": substitute_payload(new_via.field_data)}
             )
 
         return replace(self, request=new_params, via=new_via)
