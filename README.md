@@ -94,6 +94,7 @@ Jkent uses [uv](https://docs.astral.sh/uv/) for dependency management:
 ```bash
 uv sync
 uv run pytest -n auto
+uv run pytest -n auto --camoufox  # also the camoufox tests; fetches its browser once
 uvx pre-commit run --all-files
 ```
 

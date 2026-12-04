@@ -1,6 +1,10 @@
 """WorkerPage - a Playwright page bound to a single worker.
 
-Used by the unified driver's Playwright transport.
+Used by the unified driver's Playwright transport. Alongside it,
+:func:`serve_cached_parent`, which is the other half of this module's
+subject: driving a page's ``route`` layer. :class:`WorkerPage` intercepts
+to *record* (and to block) what the page fetches; ``serve_cached_parent``
+intercepts to *answer* one navigation from bytes already in hand.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from jkent.driver.database_engine.sql_manager import IncidentalCapture
 from jkent.driver.handles import WorkerHandle
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Awaitable, Callable, Iterator, Mapping
 
     from playwright.async_api import Page, Request, Response, Route
 
@@ -46,6 +50,68 @@ _BLOCKABLE_URL_RE = re.compile(
     r"|mp4|webm|ogg|mp3|wav|m4a)(?:[?#]|$)",
     re.IGNORECASE,
 )
+
+
+# Stored response headers a replay from storage must not send. The first
+# three describe the body as it crossed the wire, but a stored body is
+# served decoded. ``set-cookie`` set the session the response was fetched
+# under; replayed, it would roll the context's live cookie jar back to that
+# session (browser HTTP caches do not re-apply it either).
+_UNREPLAYABLE_HEADERS = frozenset(
+    {"content-encoding", "content-length", "transfer-encoding", "set-cookie"}
+)
+
+
+def replayable_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """The stored response headers to fulfill a decoded body with.
+
+    Args:
+        headers: The response's stored headers.
+
+    Returns:
+        Those headers, less the ones in ``_UNREPLAYABLE_HEADERS``.
+    """
+    return {
+        name: value
+        for name, value in headers.items()
+        if name.lower() not in _UNREPLAYABLE_HEADERS
+    }
+
+
+async def serve_cached_parent(
+    page: Page,
+    *,
+    url: str,
+    body: bytes,
+    headers: Mapping[str, str],
+    status: int,
+    timeout_ms: float | None = None,
+) -> None:
+    """Serve a cached response into the tab via route intercept.
+
+    Navigates ``page`` to ``url`` while a one-shot route fulfills it with the
+    given body/headers/status, so the tab sits on the real origin showing the
+    cached document (ready for a via click/submit). Only
+    :func:`replayable_headers` of ``headers`` are sent, and a
+    ``content-type`` is defaulted to HTML when absent. ``timeout_ms`` bounds
+    the staging goto; ``None`` leaves Playwright's default in place.
+
+    Takes the parent response as already-decompressed values: the caller owns
+    the read, so this stays page-level (the transport reads the run database,
+    a host reads whatever view it keeps).
+    """
+    fulfill_headers = replayable_headers(headers)
+    if "content-type" not in {k.lower() for k in fulfill_headers}:
+        fulfill_headers["content-type"] = "text/html; charset=utf-8"
+
+    async def _intercept_handler(route: Route) -> None:
+        await route.fulfill(status=status, headers=fulfill_headers, body=body)
+
+    await page.route(url, _intercept_handler, times=1)
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+    finally:
+        await page.unroute(url, _intercept_handler)
 
 
 class WorkerPage(WorkerHandle):
@@ -104,6 +170,11 @@ class WorkerPage(WorkerHandle):
         # led to. Each stays unrecorded after the pause ends: the parent's
         # sub-requests outlive staging, which returns at domcontentloaded.
         self._uncaptured: set[Request] = set()
+        #: Undoes what the transport put on the page for its current request
+        #: (the request's header route). Awaited when the page is reset for
+        #: the next one, not when the resolve returns: the step's autowait
+        #: keeps using the page, and its late fetches are the request's too.
+        self.end_request: Callable[[], Awaitable[None]] | None = None
         self._register_network_listeners()
 
     def _will_block(self, resource_type: str, url: str) -> bool:
@@ -265,6 +336,9 @@ class WorkerPage(WorkerHandle):
 
     def clear_request_state(self) -> None:
         """Reset per-request state between navigations."""
+        # The flush stores this list against the request that armed it, so
+        # it must not outlive that request's captures.
+        self.flush_captures = None
         self.incidental_requests.clear()
         self._captures.clear()
         # Cancel any capture tasks that outlived their request so their late
@@ -296,6 +370,9 @@ class WorkerPage(WorkerHandle):
     async def reset_for_reuse(self) -> None:
         """Lightweight cleanup between requests."""
         self.uses += 1
+        end_request, self.end_request = self.end_request, None
+        if end_request is not None:
+            await end_request()
         # Clear before navigation to discard stale events from the prior
         # page's in-flight sub-resources that may land during the goto.
         self.clear_request_state()
