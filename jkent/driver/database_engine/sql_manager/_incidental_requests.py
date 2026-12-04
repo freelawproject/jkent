@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import TYPE_CHECKING, Any, Final
 
 from sqlalchemy import delete, select
+from sqlalchemy.dialects.sqlite import insert
 
 from jkent.driver.database_engine.models import (
     IncidentalRequest,
+    IncidentalRequestHeaders,
     IncidentalRequestStorage,
 )
 from jkent.driver.database_engine.sql_manager._base import SQLManagerBase
@@ -28,7 +31,8 @@ if TYPE_CHECKING:
 #: name. The split is the schema's: everything particular to one fetch is a
 #: column of ``incidental_requests``, and only the payload (plus its
 #: representative response headers) is a column of the content-addressed
-#: storage table, so the two sets are disjoint.
+#: storage table, so the two sets are disjoint. ``headers_json`` is on
+#: neither: it is interned in ``incidental_request_headers``.
 _STORAGE_FIELDS: Final = set(
     model_columns(IncidentalCapture, IncidentalRequestStorage, partial=True)
 )
@@ -36,10 +40,13 @@ _REQUEST_FIELDS: Final = set(
     model_columns(IncidentalCapture, IncidentalRequest, partial=True)
 )
 #: :class:`IncidentalRequestRecord`'s columns: ``incidental_requests`` first,
-#: the storage row for the rest.
+#: then the storage row, then the interned headers.
 _RECORD_COLUMNS: Final = tuple(
     model_columns(
-        IncidentalRequestRecord, IncidentalRequest, IncidentalRequestStorage
+        IncidentalRequestRecord,
+        IncidentalRequest,
+        IncidentalRequestStorage,
+        IncidentalRequestHeaders,
     ).values()
 )
 
@@ -53,12 +60,64 @@ def incidental_record_select() -> Select[tuple[Any, ...]]:
     """The select() an :class:`IncidentalRequestRecord` is validated from.
 
     Returns:
-        The capture columns, outer-joined to their storage row.
+        The capture columns, outer-joined to their storage and headers rows.
     """
-    return select(*_RECORD_COLUMNS).outerjoin(
-        IncidentalRequestStorage,
-        IncidentalRequest.storage_id == IncidentalRequestStorage.id,
+    return (
+        select(*_RECORD_COLUMNS)
+        .outerjoin(
+            IncidentalRequestStorage,
+            IncidentalRequest.storage_id == IncidentalRequestStorage.id,
+        )
+        .outerjoin(
+            IncidentalRequestHeaders,
+            IncidentalRequest.headers_id == IncidentalRequestHeaders.id,
+        )
     )
+
+
+async def _intern_headers(
+    session: AsyncSession, texts: Collection[str]
+) -> dict[str, int]:
+    """The ``incidental_request_headers`` id of each of *texts* (no commit).
+
+    Two statements however many texts: an ``INSERT ... ON CONFLICT DO
+    NOTHING`` of all of them, which ``uq_irh_headers_md5`` turns into a
+    no-op for each text already stored, then one ``SELECT`` of every id.
+
+    Each text is hashed as it is, not re-serialized. The capture's
+    ``dump_json(request.headers)`` is already one text per header set *in
+    the order the browser gave them*, and canonicalizing (sorting the keys)
+    would throw that order away for every reader.
+
+    Args:
+        session: The open write session.
+        texts: The ``headers_json`` texts to intern.
+
+    Returns:
+        Each text's row id.
+    """
+    by_digest = {
+        hashlib.md5(text.encode(), usedforsecurity=False).digest(): text
+        for text in texts
+    }
+    if not by_digest:
+        return {}
+    await session.execute(
+        insert(IncidentalRequestHeaders)
+        .values(
+            [
+                {"headers_md5": digest, "headers_json": text}
+                for digest, text in by_digest.items()
+            ]
+        )
+        .on_conflict_do_nothing(index_elements=["headers_md5"])
+    )
+    rows = await session.execute(
+        select(
+            IncidentalRequestHeaders.id, IncidentalRequestHeaders.headers_md5
+        ).where(IncidentalRequestHeaders.headers_md5.in_(by_digest))
+    )
+    return {by_digest[row.headers_md5]: row.id for row in rows}
 
 
 class IncidentalRequestStorageMixin(SQLManagerBase):
@@ -118,6 +177,10 @@ class IncidentalRequestStorageMixin(SQLManagerBase):
         headers — treat stored response headers as representative, not exact
         (a promotion into a pre-resolved request replays them).
 
+        Request headers are interned for the whole batch before any capture
+        is written (:func:`_intern_headers`): a fixed two statements, not a
+        probe per capture.
+
         Returns:
             The incidental_requests row IDs, in record order.
         """
@@ -127,9 +190,22 @@ class IncidentalRequestStorageMixin(SQLManagerBase):
                     IncidentalRequest.parent_request_id == parent_request_id
                 )
             )
+            headers_ids = await _intern_headers(
+                session,
+                {
+                    r.headers_json
+                    for r in records
+                    if r.headers_json is not None
+                },
+            )
             ids = [
                 await self._insert_incidental_in_session(
-                    session, parent_request_id, record
+                    session,
+                    parent_request_id,
+                    record,
+                    None
+                    if record.headers_json is None
+                    else headers_ids[record.headers_json],
                 )
                 for record in records
             ]
@@ -141,6 +217,7 @@ class IncidentalRequestStorageMixin(SQLManagerBase):
         session: AsyncSession,
         parent_request_id: int,
         record: IncidentalCapture,
+        headers_id: int | None,
     ) -> int:
         """Dedup-and-insert one incidental inside a session (no commit).
 
@@ -148,6 +225,7 @@ class IncidentalRequestStorageMixin(SQLManagerBase):
             session: The open session to insert into.
             parent_request_id: The navigation that captured it.
             record: The capture to store.
+            headers_id: Its interned request headers' row, if it had any.
 
         Returns:
             The new ``incidental_requests`` row id.
@@ -187,6 +265,7 @@ class IncidentalRequestStorageMixin(SQLManagerBase):
             **record.model_dump(include=_REQUEST_FIELDS),
             parent_request_id=parent_request_id,
             storage_id=storage_id,
+            headers_id=headers_id,
         )
         session.add(ir)
         await session.flush()
