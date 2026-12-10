@@ -81,12 +81,32 @@ class ProxySetting(Enum):
         ENVIRONMENT: The environment's proxy settings (``HTTP_PROXY``,
             ``HTTPS_PROXY``, ``ALL_PROXY``, ``NO_PROXY``), falling back to
             the OS proxy settings on macOS and Windows; with none set, a
-            direct connection.
+            direct connection. A browser is launched with no proxy option,
+            so it applies its own system/environment handling.
         DIRECT: A direct connection, whatever the environment says.
     """
 
     ENVIRONMENT = "environment"
     DIRECT = "direct"
+
+
+def resolve_proxy(
+    proxy: str | ProxySetting | None,
+    scraper: type[BaseScraper[Any]] | BaseScraper[Any],
+) -> str | ProxySetting:
+    """The proxy a transport uses, by the rule :class:`ProxySetting` states.
+
+    Args:
+        proxy: The run's choice; ``None`` defers to the scraper.
+        scraper: The scraper whose ``proxy`` applies next.
+
+    Returns:
+        The first choice made, else :attr:`ProxySetting.ENVIRONMENT`.
+    """
+    for choice in (proxy, scraper.proxy):
+        if choice is not None:
+            return choice
+    return ProxySetting.ENVIRONMENT
 
 
 class DriverRequirement(Enum):
@@ -298,9 +318,10 @@ class BaseScraper(Generic[ScraperReturnType]):
     #         return ctx
     ssl_context: ClassVar[ssl.SSLContext | None] = None
 
-    # The proxy this scraper's HTTP requests go through: a proxy URL, a
-    # ProxySetting, or None to leave it to the environment. A proxy set in
-    # the run's config wins over this.
+    # The proxy this scraper's requests go through, on the HTTP and browser
+    # transports alike: a proxy URL, a ProxySetting, or None to leave it to
+    # the environment. A proxy set in the run's config wins over this (see
+    # resolve_proxy).
     proxy: ClassVar[str | ProxySetting | None] = None
 
     # ------------------------------------------------------------------
