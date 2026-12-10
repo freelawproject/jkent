@@ -4,7 +4,8 @@ Used by the unified driver's Playwright transport. Alongside it,
 :func:`serve_cached_parent`, which is the other half of this module's
 subject: driving a page's ``route`` layer. :class:`WorkerPage` intercepts
 to *record* (and to block) what the page fetches; ``serve_cached_parent``
-intercepts to *answer* one navigation from bytes already in hand.
+intercepts to *answer* one navigation from bytes already in hand, and,
+given a lookup, the sub-requests that navigation re-fires.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import contextlib
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from jkent.common.serialization import dump_json
@@ -22,7 +25,7 @@ from jkent.driver.database_engine.sql_manager import IncidentalCapture
 from jkent.driver.handles import WorkerHandle
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Mapping
+    from collections.abc import Iterator, Mapping
 
     from playwright.async_api import Page, Request, Response, Route
 
@@ -78,6 +81,22 @@ def replayable_headers(headers: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+@dataclass(frozen=True)
+class CachedResponse:
+    """A stored response to fulfill a request with, its body decoded."""
+
+    status: int
+    headers: Mapping[str, str]
+    body: bytes
+
+
+#: Answers a staged page's sub-request from storage: called with the
+#: request's method, URL and body; ``None`` sends it to the network.
+SubRequestLookup = Callable[
+    [str, str, bytes | None], Awaitable[CachedResponse | None]
+]
+
+
 async def serve_cached_parent(
     page: Page,
     *,
@@ -86,6 +105,7 @@ async def serve_cached_parent(
     headers: Mapping[str, str],
     status: int,
     timeout_ms: float | None = None,
+    sub_requests: SubRequestLookup | None = None,
 ) -> None:
     """Serve a cached response into the tab via route intercept.
 
@@ -95,6 +115,15 @@ async def serve_cached_parent(
     :func:`replayable_headers` of ``headers`` are sent, and a
     ``content-type`` is defaulted to HTML when absent. ``timeout_ms`` bounds
     the staging goto; ``None`` leaves Playwright's default in place.
+
+    With ``sub_requests``, every other request the page makes until the goto
+    returns is offered to it first: a :class:`CachedResponse` answers it
+    (headers filtered the same way), ``None`` falls back to the page's other
+    routes (the resource blocker) and the network. Requests the page makes
+    after ``domcontentloaded`` go to the network. Like any route, the
+    catch-all leaves the browser's HTTP cache off for the page while it is
+    installed (see ``_BLOCKABLE_URL_RE``); that costs nothing on a page whose
+    resource blocker already has a route.
 
     Takes the parent response as already-decompressed values: the caller owns
     the read, so this stays page-level (the transport reads the run database,
@@ -107,11 +136,37 @@ async def serve_cached_parent(
     async def _intercept_handler(route: Route) -> None:
         await route.fulfill(status=status, headers=fulfill_headers, body=body)
 
+    async def _sub_request_handler(route: Route) -> None:
+        assert sub_requests is not None
+        request = route.request
+        try:
+            cached = await sub_requests(
+                request.method, request.url, request.post_data_buffer
+            )
+        except Exception as exc:
+            # A broken stored row must not hang the page's request.
+            logger.warning(f"Cached sub-request {request.url} unread: {exc}")
+            cached = None
+        if cached is None:
+            await route.fallback()
+            return
+        await route.fulfill(
+            status=cached.status,
+            headers=replayable_headers(cached.headers),
+            body=cached.body,
+        )
+
+    # Routes are tried newest first, so the document's own route, added
+    # last, answers the navigation itself.
+    if sub_requests is not None:
+        await page.route("**/*", _sub_request_handler)
     await page.route(url, _intercept_handler, times=1)
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     finally:
         await page.unroute(url, _intercept_handler)
+        if sub_requests is not None:
+            await page.unroute("**/*", _sub_request_handler)
 
 
 class WorkerPage(WorkerHandle):

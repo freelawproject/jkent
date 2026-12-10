@@ -890,6 +890,7 @@ async def staging_site() -> AsyncIterator[_StagingSite]:
     app.router.add_get(
         "/slow.json", counted('{"slow":1}', "application/json", delay=0.5)
     )
+    app.router.add_get("/pic.png", counted("\x89PNG\r\n\x1a\n", "image/png"))
     app.router.add_get("/child", counted(_STAGED_CHILD_HTML, "text/html"))
     app.router.add_get(
         "/child.json", counted('{"child":1}', "application/json")
@@ -956,6 +957,240 @@ async def test_resolve_stores_no_staging_traffic_as_the_childs(
 
     assert staging_site.hits["/app.js"] == 1
     assert sorted(urls) == [f"{base}/child", f"{base}/child.json"]
+
+
+#: A staged parent whose sub-requests the parent's own navigation stored.
+#: Synchronous XHRs, so each one is answered before ``domcontentloaded``
+#: and the page records what it was answered with.
+_CACHED_PARENT_HTML = (
+    "<html><head><script src='/app.js'></script></head><body>"
+    "<a id='go' href='/child'>go</a><img src='/pic.png'>"
+    "<script>"
+    "function send(method, url, body) {"
+    "  const x = new XMLHttpRequest(); x.open(method, url, false);"
+    "  x.setRequestHeader('X-Token', 'fresh'); x.send(body);"
+    "  return x.responseText;"
+    "}"
+    "const d = document.body.dataset;"
+    "d.get = send('GET', '/data.json', null);"
+    "d.post = send('POST', '/post.json', 'q=1');"
+    "d.miss = send('GET', '/miss.json', null);"
+    "</script></body></html>"
+)
+
+
+async def _store_parent_incidentals(
+    transport: PlaywrightTransport, parent_id: int, base: str
+) -> None:
+    """Store the cached parent's sub-requests as its navigation captured them.
+
+    Two POSTs to one URL, told apart by body; a ``/miss.json`` that failed,
+    so has no body to serve; and a ``/child.json``, which the child's own
+    navigation must still fetch live.
+    """
+
+    def capture(
+        method: str,
+        path: str,
+        response: bytes | None,
+        *,
+        body: bytes | None = None,
+        resource_type: str = "xhr",
+    ) -> IncidentalCapture:
+        rec = IncidentalCapture(
+            resource_type=resource_type,
+            method=method,
+            url=f"{base}{path}",
+            body=body,
+        )
+        if response is None:
+            rec.failure_reason = "net::ERR_FAILED"
+        else:
+            rec.status_code = 200
+            rec.response_headers_json = json.dumps(
+                {"content-type": "text/plain", "content-encoding": "gzip"}
+            )
+            rec.set_body(response, compress(response))
+        return rec
+
+    db = transport._db
+    assert db is not None
+    await db.replace_incidental_requests(
+        parent_id,
+        [
+            capture(
+                "GET",
+                "/app.js",
+                b"document.documentElement.dataset.cached = '1';",
+                resource_type="script",
+            ),
+            capture("GET", "/data.json", b"cached-get"),
+            capture("POST", "/post.json", b"cached-other", body=b"q=0"),
+            capture("POST", "/post.json", b"cached-post", body=b"q=1"),
+            capture("GET", "/miss.json", None),
+            capture("GET", "/child.json", b"cached-child"),
+        ],
+    )
+
+
+async def check_staging_serves_sub_requests(
+    transport: PlaywrightTransport,
+    sf: async_sessionmaker[AsyncSession],
+    site: _StagingSite,
+) -> None:
+    """What the parent's navigation stored answers its re-fired requests.
+
+    Scripts and XHRs alike, GET or POST: a stored row with a body is served
+    and the site never sees the request; anything else goes to the network,
+    and blocked types stay blocked.
+    """
+    base = site.base
+    parent_id = await _insert_staged_parent(
+        sf, url=f"{base}/parent", body=_CACHED_PARENT_HTML.encode()
+    )
+    await _store_parent_incidentals(transport, parent_id, base)
+    handle = await transport.acquire(0)
+
+    await transport._stage_parent_tab(
+        handle.page, parent_id, timeout_ms=10_000
+    )
+
+    page = handle.page
+    # Read off the DOM: camoufox evaluates in an isolated world, which does
+    # not see globals the page's own scripts set.
+    assert (
+        await page.evaluate("document.documentElement.dataset.cached") == "1"
+    )
+    assert await page.evaluate("document.body.dataset.get") == "cached-get"
+    assert await page.evaluate("document.body.dataset.post") == "cached-post"
+    assert await page.evaluate("document.body.dataset.miss") == '{"miss":1}'
+    assert site.hits == {"/miss.json": 1}
+
+
+async def check_served_staging_traffic_is_not_the_childs(
+    transport: PlaywrightTransport,
+    sf: async_sessionmaker[AsyncSession],
+    site: _StagingSite,
+) -> None:
+    """Served responses fire ``response`` events too; none is the child's.
+
+    And the serving ends with staging: the child's own sub-request is
+    fetched live even though the parent stored a row for it.
+    """
+    base = site.base
+    parent_id = await _insert_staged_parent(
+        sf, url=f"{base}/parent", body=_CACHED_PARENT_HTML.encode()
+    )
+    await _store_parent_incidentals(transport, parent_id, base)
+
+    urls = await _resolve_staged_child(transport, sf, site, parent_id)
+
+    assert sorted(urls) == [f"{base}/child", f"{base}/child.json"]
+    assert site.hits == {"/miss.json": 1, "/child": 1, "/child.json": 1}
+
+
+async def test_stage_parent_tab_serves_sub_requests_from_stored_incidentals(
+    nav_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    staging_site: _StagingSite,
+) -> None:
+    await check_staging_serves_sub_requests(
+        nav_transport, memory_session_factory, staging_site
+    )
+
+
+async def test_resolve_stores_no_served_staging_traffic_as_the_childs(
+    nav_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    staging_site: _StagingSite,
+) -> None:
+    await check_served_staging_traffic_is_not_the_childs(
+        nav_transport, memory_session_factory, staging_site
+    )
+
+
+@pytest.mark.parametrize(
+    ("bodies", "served"),
+    [
+        # The parent's load sends a nonce: every capture differs from the
+        # replay, but they are all that one request.
+        pytest.param([b'{"t":1}', b'{"t":1}'], b"first", id="one-request"),
+        # Two different operations: the replay's is neither.
+        pytest.param([b'{"op":"A"}', b'{"op":"B"}'], None, id="two-requests"),
+    ],
+)
+async def test_unmatched_sub_request_body_is_served_only_when_unambiguous(
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    bodies: list[bytes],
+    served: bytes | None,
+) -> None:
+    """A body no capture sent gets a stored response only if all sent one.
+
+    Captures that sent different bodies were different requests, and which
+    of their responses belongs to a third is unknowable; the network
+    answers it instead.
+    """
+    sf = memory_session_factory
+    transport = PlaywrightTransport(_Scraper(), db=_sql_manager(sf))
+    url = "https://x.example/graphql"
+    parent_id = await _insert_request_row(sf, "https://x.example/parent")
+    captures = []
+    for sent, response in zip(bodies, (b"first", b"second"), strict=True):
+        capture = IncidentalCapture(
+            resource_type="fetch", method="POST", url=url, body=sent
+        )
+        capture.status_code = 200
+        capture.response_headers_json = "{}"
+        capture.set_body(response, compress(response))
+        captures.append(capture)
+    db = transport._db
+    assert db is not None
+    await db.replace_incidental_requests(parent_id, captures)
+
+    lookup = await transport._parent_sub_requests(parent_id)
+    cached = await lookup("POST", url, b'{"op":"C","t":2}')
+
+    assert (cached.body if cached is not None else None) == served
+    # A body a capture did send still gets that capture's response.
+    lookup = await transport._parent_sub_requests(parent_id)
+    exact = await lookup("POST", url, bodies[1])
+    assert exact is not None
+    assert exact.body == (b"first" if bodies[0] == bodies[1] else b"second")
+
+
+async def test_repeated_sub_request_replays_captures_in_order(
+    memory_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A request the parent made twice gets each stored answer in turn.
+
+    A page that polls (first "loading", then the content) must replay to
+    the content; once the captures run out, the network answers, as for
+    any request the parent's navigation did not store.
+    """
+    sf = memory_session_factory
+    transport = PlaywrightTransport(_Scraper(), db=_sql_manager(sf))
+    url = "https://x.example/status.json"
+    parent_id = await _insert_request_row(sf, "https://x.example/parent")
+    captures = []
+    for response in (b"loading", b"<a href='/target'>ready</a>"):
+        capture = IncidentalCapture(
+            resource_type="fetch", method="GET", url=url
+        )
+        capture.status_code = 200
+        capture.response_headers_json = "{}"
+        capture.set_body(response, compress(response))
+        captures.append(capture)
+    db = transport._db
+    assert db is not None
+    await db.replace_incidental_requests(parent_id, captures)
+
+    lookup = await transport._parent_sub_requests(parent_id)
+    first = await lookup("GET", url, None)
+    second = await lookup("GET", url, None)
+
+    assert first is not None and first.body == b"loading"
+    assert second is not None and second.body == b"<a href='/target'>ready</a>"
+    assert await lookup("GET", url, None) is None
 
 
 async def test_resolve_no_via_child_navigates_to_own_url(

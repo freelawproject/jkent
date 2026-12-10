@@ -45,7 +45,11 @@ from tests.driver.unified.test_playwright_transport import (
     _insert_request_row,
     _Scraper,
     _sql_manager,
+    _StagingSite,
+    check_served_staging_traffic_is_not_the_childs,
+    check_staging_serves_sub_requests,
     resolve_refused,
+    staging_site,  # noqa: F401 -- a fixture, used by name
 )
 from tests.driver.unified.test_transport_conformance import (
     ClassificationConformance,
@@ -237,3 +241,43 @@ async def test_connection_refused_is_a_network_transient(
         await transport.aclose()
     assert exc.kind is TransientKind.NETWORK
     assert isinstance(exc.__cause__, PlaywrightError)
+
+
+# --- Staging from stored incidentals ---------------------------------------
+#
+# Firefox's route layer is not Chromium's: the same staging checks, over a
+# real camoufox.
+
+
+@pytest.fixture
+async def camoufox_nav_transport(
+    memory_session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[PlaywrightTransport]:
+    transport = _camoufox_transport(
+        _Scraper(), db=_sql_manager(memory_session_factory)
+    )
+    await transport.open()
+    try:
+        yield transport
+    finally:
+        await transport.aclose()
+
+
+async def test_camoufox_staging_serves_sub_requests(
+    camoufox_nav_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    staging_site: _StagingSite,  # noqa: F811
+) -> None:
+    await check_staging_serves_sub_requests(
+        camoufox_nav_transport, memory_session_factory, staging_site
+    )
+
+
+async def test_camoufox_served_staging_traffic_is_not_the_childs(
+    camoufox_nav_transport: PlaywrightTransport,
+    memory_session_factory: async_sessionmaker[AsyncSession],
+    staging_site: _StagingSite,  # noqa: F811
+) -> None:
+    await check_served_staging_traffic_is_not_the_childs(
+        camoufox_nav_transport, memory_session_factory, staging_site
+    )
