@@ -257,7 +257,8 @@ class BaseScraper(Generic[ScraperReturnType]):
             should be paced separately from the default (``Request(rate_limit=
             name)`` / ``@step(rate_limit=name)``). See
             :mod:`jkent.common.rate_limits`.
-        default_headers: Baseline HTTP headers for every httpx2 request.
+        default_headers: Baseline HTTP headers for every request, on every
+            transport.
     """
 
     # === METADATA FOR AUTODOC ===
@@ -292,16 +293,20 @@ class BaseScraper(Generic[ScraperReturnType]):
     # live run used is refused. Validated in __init_subclass__.
     named_rate_limits: ClassVar[Mapping[str, Pace]] = {}
 
-    # Baseline HTTP headers the httpx2 transport sends with every request.
-    # A per-request header with the same name (matched case-insensitively,
+    # Baseline HTTP headers every transport sends with every request. A
+    # per-request header with the same name (matched case-insensitively,
     # including permanent headers merged into the request) overrides the
-    # default. The Playwright/Camoufox transports ignore these — the
-    # browser supplies its own headers. An escape hatch, rarely needed: a
-    # default here applies to every request, so e.g. a Content-Type default
-    # also relabels form bodies. A Cookie default is folded into each
-    # request's own cookies, over the session's — unless the request sets
-    # its own Cookie header, which replaces the default whole, like any
-    # other header. A request's cookies= still merges by name over either.
+    # default. An escape hatch, rarely needed: a default here applies to
+    # every request, so e.g. a Content-Type default also relabels form
+    # bodies. Over httpx2, a Cookie default is folded into each request's
+    # own cookies, over the session's — unless the request sets its own
+    # Cookie header, which replaces the default whole, like any other
+    # header. A request's cookies= still merges by name over either. The
+    # Playwright/Camoufox transports send the defaults to the request's own
+    # origin only — the document, its same-origin redirects and the page's
+    # same-origin sub-requests, never the third-party hosts the page loads
+    # from — except that a redirect to another origin still carries them.
+    # A Cookie default has no effect there: the browser sends its own.
     default_headers: ClassVar[Mapping[str, str]] = {}
 
     # Driver requirements — capabilities the scraper needs from its driver.
