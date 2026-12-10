@@ -55,7 +55,7 @@ from jkent.common.rate_limits import (
 from jkent.contracts import require
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
 
     from jkent.data_types import Request
 
@@ -819,14 +819,26 @@ class RateLimiters(Mapping[str, RateLimiter]):
                 unknown names at enqueue, so this is reached only by a
                 request that never went through it.
         """
-        name = request.rate_limit or DEFAULT_RATE_LIMIT
-        try:
-            return self._limiters[name]
-        except KeyError:
+        limiter = self.find_for_request(request)
+        if limiter is None:
             raise ValueError(
-                f"Request names rate limit {name!r}, but this run's lanes "
-                f"are {list(self._limiters)}"
-            ) from None
+                f"Request names rate limit "
+                f"{request.rate_limit or DEFAULT_RATE_LIMIT!r}, but this "
+                f"run's lanes are {list(self._limiters)}"
+            )
+        return limiter
+
+    def find_for_request(self, request: Request) -> RateLimiter | None:
+        """The limiter pacing ``request``, or ``None`` for an unknown lane.
+
+        Args:
+            request: The request whose lane is wanted.
+
+        Returns:
+            The limiter for the lane the request names (``rate_limit``
+            None = default); ``None`` for a lane this run does not have.
+        """
+        return self._limiters.get(request.rate_limit or DEFAULT_RATE_LIMIT)
 
     def ready_lanes(self) -> list[str]:
         """The lanes that can take a request now.
@@ -840,19 +852,25 @@ class RateLimiters(Mapping[str, RateLimiter]):
             if limiter.ready_in() == 0
         ]
 
-    def next_ready_in(self) -> float | None:
+    def next_ready_in(
+        self, lanes: Iterable[str] | None = None
+    ) -> float | None:
         """How long until a lane that is not ready becomes so.
+
+        Args:
+            lanes: The lane names to look at; ``None`` looks at every lane.
 
         Returns:
             The shortest wait any waiting lane reports; ``None`` when
             none can say (each is waiting on a response), or none is
             waiting.
         """
-        waits = [
-            wait
-            for limiter in self._limiters.values()
-            if (wait := limiter.ready_in())
-        ]
+        limiters = (
+            self._limiters.values()
+            if lanes is None
+            else (self._limiters[name] for name in lanes)
+        )
+        waits = [wait for limiter in limiters if (wait := limiter.ready_in())]
         return min(waits, default=None)
 
     def probe_reports(self) -> dict[str, ProbeReport]:
