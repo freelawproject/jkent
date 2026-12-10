@@ -37,7 +37,12 @@ from jkent.common.decorator_metadata import DEFAULT_PRIORITY, TimeoutType
 from jkent.common.headers import merge_headers
 from jkent.common.incidental import Multiple, Singular
 from jkent.common.response import Response
-from jkent.common.via import FieldValue, ViaFormSubmit, ViaLink
+from jkent.common.via import (
+    FieldValue,
+    FormPlaceholder,
+    ViaFormSubmit,
+    ViaLink,
+)
 from jkent.contracts import ensure
 
 __all__ = [
@@ -449,6 +454,15 @@ def _requote_uri(uri: str) -> str:
     return quote("".join(out), safe=_REQUOTE_SAFE)
 
 
+def _unwrap(value: Any) -> Any:
+    """The resolver a :class:`FormPlaceholder` wraps, else ``value`` itself.
+
+    Returns:
+        What to await for ``value``, or ``value`` when it is no placeholder.
+    """
+    return value.resolver if isinstance(value, FormPlaceholder) else value
+
+
 class SkipDeduplicationCheck(Enum):
     """Sentinel for ``deduplication_key`` that skips the dedup check.
 
@@ -781,6 +795,13 @@ class Request:
         result substituted everywhere — the HTTP and browser transports must
         submit identical data.
 
+        ``Form.submit`` stands a resolver in as a :class:`FormPlaceholder`:
+        which boxes, options or controls its result takes depends on the
+        result, so a pair list holding one is replaced by the form's pairs
+        laid out again with every result, as the values themselves would
+        be. A bare resolver in a caller's own pairs is replaced by its
+        whole result wherever it appears.
+
         Returns:
             ``self`` when there is nothing to resolve; otherwise a new
             Request carrying the resolved values.
@@ -798,7 +819,7 @@ class Request:
         if isinstance(self.via, ViaFormSubmit):
             values.extend(pair[1] for pair in self.via.field_data)
 
-        pending = {id(value): value for value in values if callable(value)}
+        pending = {id(fn): fn for fn in map(_unwrap, values) if callable(fn)}
         if not pending:
             return self
 
@@ -826,7 +847,7 @@ class Request:
             resolved[key] = value
 
         def concrete(value: Any) -> Any:
-            return resolved[id(value)] if callable(value) else value
+            return resolved[id(_unwrap(value))] if callable(value) else value
 
         def substitute(d: dict[str, Any]) -> dict[str, Any]:
             return {name: concrete(value) for name, value in d.items()}
@@ -835,6 +856,9 @@ class Request:
             if isinstance(payload, dict):
                 return substitute(payload)
             if isinstance(payload, list):
+                for _, value in payload:
+                    if isinstance(value, FormPlaceholder):
+                        return value.merge(resolved)
                 return [(name, concrete(value)) for name, value in payload]
             return payload
 
