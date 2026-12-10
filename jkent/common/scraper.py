@@ -711,8 +711,7 @@ class BaseScraper(Generic[ScraperReturnType]):
                 if meta.speculative:
                     # Store the validated Speculative model instance as a
                     # template for the driver.
-                    if func_name not in templates:
-                        templates[func_name] = []
+                    templates.setdefault(func_name, [])
                     assert meta.speculative_param is not None
                     templates[func_name].append(
                         validated_kwargs[meta.speculative_param]
