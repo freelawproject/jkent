@@ -213,12 +213,32 @@ class RequestQueue:
         Returns:
             The insert's outcome, as ``insert_request`` reports it.
         """
+        return await self.db.insert_request(
+            await self.root_request_row(request, deduplicate=deduplicate)
+        )
+
+    async def root_request_row(
+        self, request: Request, *, deduplicate: bool = True
+    ) -> RequestInsert:
+        """The row :meth:`insert_root_request` inserts, without inserting it.
+
+        For a caller that writes it inside a transaction of its own, with
+        ``insert_request_in_session``.
+
+        Args:
+            request: The request to serialize.
+            deduplicate: Keep the request's dedup key. ``False`` clears it,
+                so the row always inserts.
+
+        Returns:
+            The row to insert.
+        """
         # A hand-built request can still carry async field resolvers.
         request = await request.resolve_deferred_fields()
         request_data = self._insert_payload(request)
         if not deduplicate:
             request_data.deduplication_key = None
-        return await self.db.insert_request(request_data)
+        return request_data
 
     @ensure(
         lambda self, result: (  # pyrefly: ignore[implicit-any-lambda]

@@ -668,9 +668,8 @@ class BaseScraper(Generic[ScraperReturnType]):
 
         For speculative entries (parameter subclassing the Speculative ABC),
         the validated model instance is stored in ``_speculation_templates``
-        (paired with the raw seed value it was validated from) for the driver
-        to consume during speculation seeding. No requests are yielded for
-        speculative entries here.
+        for the driver to consume during speculation seeding. No requests are
+        yielded for speculative entries here.
 
         Args:
             params: List of single-key dicts mapping entry function name to kwargs.
@@ -693,6 +692,12 @@ class BaseScraper(Generic[ScraperReturnType]):
             for method, info in self._list_entry_info()
         }
 
+        # Each seeding starts its templates over: a scraper seeded a second
+        # time, as when a failed open is retried, would otherwise speculate
+        # every template twice.
+        templates: dict[str, list[Speculative]] = {}
+        self._speculation_templates = templates
+
         for invocation in params:
             for func_name, kwargs_dict in invocation.items():
                 if func_name not in entry_map:
@@ -705,20 +710,11 @@ class BaseScraper(Generic[ScraperReturnType]):
 
                 if meta.speculative:
                     # Store the validated Speculative model instance as a
-                    # template for the driver, alongside the raw seed value
-                    # it was validated from (persisted with the speculation
-                    # state so hosts can map state rows back to their seed).
-                    if not hasattr(self, "_speculation_templates"):
-                        self._speculation_templates: dict[
-                            str, list[tuple[Speculative, Any]]
-                        ] = {}
-                    if func_name not in self._speculation_templates:
-                        self._speculation_templates[func_name] = []
+                    # template for the driver.
+                    templates.setdefault(func_name, [])
                     assert meta.speculative_param is not None
-                    template = validated_kwargs[meta.speculative_param]
-                    raw_seed_value = kwargs_dict.get(meta.speculative_param)
-                    self._speculation_templates[func_name].append(
-                        (template, raw_seed_value)
+                    templates[func_name].append(
+                        validated_kwargs[meta.speculative_param]
                     )
                 else:
                     for request in method(**validated_kwargs):

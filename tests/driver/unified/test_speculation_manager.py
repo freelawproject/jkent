@@ -76,7 +76,6 @@ def _saved(func_name: str) -> SpeculationStateInsert:
         stopped=False,
         param_index=0,
         template_json=_Id(n=1).model_dump_json(),
-        seed_value_json=None,
     )
 
 
