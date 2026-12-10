@@ -62,9 +62,9 @@ def test_form_submit_carries_resolver_in_both_payload_and_via():
     )
 
     assert isinstance(request.via, ViaFormSubmit)
-    assert isinstance(request.request.data, dict)
-    assert request.request.data["captcha"] is resolver
-    assert request.via.field_data["captcha"] is resolver
+    assert isinstance(request.request.data, list)
+    assert request.request.data[1] == ("captcha", resolver)
+    assert request.via.field_data[1] == ("captcha", resolver)
 
 
 async def test_resolve_substitutes_post_data_and_via():
@@ -76,8 +76,9 @@ async def test_resolve_substitutes_post_data_and_via():
     resolved = await request.resolve_deferred_fields()
 
     assert isinstance(resolved.via, ViaFormSubmit)
-    assert resolved.request.data == {"q": "smith", "captcha": "solved"}
-    assert resolved.via.field_data == {"q": "smith", "captcha": "solved"}
+    expected = [("q", "smith"), ("captcha", "solved")]
+    assert resolved.request.data == expected
+    assert resolved.via.field_data == expected
     # One external call even though the resolver appears in two places.
     assert calls["count"] == 1
 
@@ -90,9 +91,9 @@ async def test_resolve_substitutes_get_params():
 
     resolved = await request.resolve_deferred_fields()
 
-    assert resolved.request.params == {"q": "", "captcha": "solved"}
+    assert resolved.request.params == [("q", ""), ("captcha", "solved")]
     assert isinstance(resolved.via, ViaFormSubmit)
-    assert resolved.via.field_data == {"q": "", "captcha": "solved"}
+    assert resolved.via.field_data == [("q", ""), ("captcha", "solved")]
 
 
 async def test_resolver_may_return_a_list():
@@ -101,8 +102,7 @@ async def test_resolver_may_return_a_list():
 
     resolved = await request.resolve_deferred_fields()
 
-    assert isinstance(resolved.request.data, dict)
-    assert resolved.request.data["captcha"] == ["a", "b"]
+    assert resolved.request.data == [("q", ""), ("captcha", ["a", "b"])]
 
 
 async def test_resolve_works_without_via():
@@ -272,7 +272,7 @@ async def test_prepare_enqueue_serializes_resolved_values():
     assert request_data.body is not None
     assert b"solved" in request_data.body
     assert request_data.via_json is not None
-    assert '"captcha":"solved"' in request_data.via_json
+    assert '["captcha","solved"]' in request_data.via_json
     assert "resolve" not in request_data.via_json
     # The key is the resolved request's, as if the value had been concrete.
     concrete = _search_form().submit(

@@ -40,7 +40,7 @@ def test_via_form_submit_round_trip_pins_wire_shape() -> None:
     via = ViaFormSubmit(
         form_selector=CSS("#search"),
         submit_selector='button[type="submit"]',
-        field_data={"q": "smith", "court": ["a", "b"]},
+        field_data=[("court", "a"), ("q", "smith"), ("court", "b")],
         description="search form",
     )
     raw = via.to_json()
@@ -48,7 +48,7 @@ def test_via_form_submit_round_trip_pins_wire_shape() -> None:
         "type": "form_submit",
         "form_selector": {"value": "#search", "grammar": "css"},
         "submit_selector": 'button[type="submit"]',
-        "field_data": {"q": "smith", "court": ["a", "b"]},
+        "field_data": [["court", "a"], ["q", "smith"], ["court", "b"]],
         "description": "search form",
     }
     assert via_from_json(raw) == via
