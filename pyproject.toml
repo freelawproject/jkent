@@ -19,7 +19,6 @@ dependencies = [
     "lxml>=5.2",
     # used via lxml's .cssselect()
     "cssselect",
-    "pyrate-limiter>=4.0.0",
     "typing-extensions>=4.15.0",
 ]
 authors = [{ name = "Free Law Project" }]
@@ -27,28 +26,42 @@ license = "BSD-2-Clause"
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Typing :: Typed",
 ]
 
 [project.urls]
-homepage = "https://github.com/freelawproject/kent"
-source = "https://github.com/freelawproject/kent"
-issues = "https://github.com/freelawproject/kent/issues"
+homepage = "https://github.com/freelawproject/jkent"
+source = "https://github.com/freelawproject/jkent"
+issues = "https://github.com/freelawproject/jkent/issues"
 
 [project.optional-dependencies]
 # Everything needed to actually run drivers (database engine, transports,
 # browsers). CourtListener installs jkent[operational]; juriscraper doesn't.
 operational = [
-    "sqlalchemy[asyncio]>=2.0",
+    # Capped: 2.1 retypes Select/Row (the sql_manager's `.tuples()` narrowing
+    # is deprecated there) and renders `Mapped[float]` as DOUBLE, which the
+    # schema snapshot does not expect. Lift once the engine is ported.
+    "sqlalchemy[asyncio]>=2.0,<2.1",
     "aiosqlite>=0.22.1",
-    "alembic>=1.13",
     "httpx2[socks,http2,brotli]>=2.16.2",
     # Pinned: jkent monkey-patches h11._headers.normalize_and_validate
     # (gated on the H11_HEADER_FIXES driver requirement) and relies on
     # h11's internal API. Bumps must re-verify the patch.
     "h11==0.16.0",
     "zstandard>=0.25.0",
-    "playwright>=1.57.0",
-    "camoufox[geoip]>=0.4.0",
+    # Capped: camoufox 0.4's Firefox speaks the Juggler protocol of the
+    # Playwright it was built against and rejects launch options newer
+    # drivers send (1.66: `Browser.setDownloadOptions.legacyInterceptor`).
+    # 1.61 is the newest release the camoufox suite has run against.
+    "playwright>=1.57.0,<1.62",
+    # Capped: 0.5 is a shim over the renamed `camoucat` package and resolves
+    # a proxy's exit IP differently, which fails the proxied-navigation test.
+    # Lift when the camoufox engine moves to camoucat.
+    "camoufox[geoip]>=0.4.0,<0.5",
     # API only, never the SDK: jkent.observability records against the global
     # providers and emits nothing until the host installs an SDK (see
     # jkent/observability/METRICS.md).
@@ -93,8 +106,8 @@ filterwarnings = [
 
 [tool.setuptools]
 [tool.setuptools.package-data]
-# The database engine's migrations include raw SQL alongside the .py steps.
-"jkent" = ["**/*.sql"]
+# PEP 561 marker: jkent ships its annotations inline.
+"jkent" = ["py.typed"]
 
 [tool.setuptools.packages.find]
 include = ["jkent*"]

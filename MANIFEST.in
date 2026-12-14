@@ -1,0 +1,3 @@
+# The sdist carries the package only; setuptools would otherwise pick up
+# tests/test*.py by default.
+prune tests
