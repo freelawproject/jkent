@@ -1,0 +1,73 @@
+# Linux + Xvfb + xdotool: the environment where CloudflareHandler's OS-level
+# click can clear an interstitial. See Dockerfile.
+#
+# The image's only browser is camoufox: scrapers that need Playwright's stock
+# Chromium or Firefox do not run in it.
+#
+#   docker compose -f docker/compose.yaml build
+#   docker compose -f docker/compose.yaml run --rm jkent            # shell
+#   docker compose -f docker/compose.yaml run --rm jkent \
+#     python scripts/run_unified.py --help
+#
+# This file needs only jkent and a juriscraper checkout, and drives scrapers
+# with scripts/run_unified.py from the mounted checkout (a local-development
+# script; it is not in the jkent wheel). Paths inside this repo have
+# defaults; the juriscraper checkout lives outside it, so JKENT_JURISCRAPER_PATH
+# is required (compose refuses every command, build included, without it). Set
+# it and any override below either exported or in a `.env` beside this file;
+# a relative path resolves against this directory.
+#
+# A downstream tool extends this with its own overlay compose file: mount its
+# checkouts under /work and list them in JKENT_EXTRA_EDITABLES, which the
+# entrypoint installs editable alongside jkent and juriscraper.
+
+services:
+  jkent:
+    build:
+      # The repo root, for pyproject.toml + uv.lock; /.dockerignore keeps the
+      # context to the few files the Dockerfile copies.
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: jkent-cf:latest
+    # An init as PID 1 forwards signals and reaps orphans (Xvfb, browser
+    # children). Without it the exec'd command is PID 1, which the kernel
+    # never sends a signal it has no handler for, so a SIGTERM that lands
+    # before the run installs its handlers is silently dropped.
+    init: true
+    # On stop, in-flight browser requests finish and persist (default is 10s).
+    stop_grace_period: 2m
+    # Firefox will fall over on the default 64MB /dev/shm.
+    shm_size: 1gb
+    working_dir: /work/jkent
+    environment:
+      DISPLAY: ":99"
+      SCREEN_GEOMETRY: "1920x1080x24"
+      PYTHONUNBUFFERED: "1"
+      # Where RunBootstrapper resolves browser profiles
+      # ($JKENT_HOME/profiles/{name}); mounted from the host below.
+      JKENT_HOME: /work/jkent-home
+    volumes:
+      # Known issue: the editable install at start runs as root and writes
+      # *.egg-info into these checkouts. On rootful Linux (docker, rootful
+      # podman) those files are root-owned on the host, and a host-side
+      # `uv sync`/`pip install -e` then fails until they are removed.
+      # The code under test — your working tree, installed editable at start.
+      - ${JKENT_PATH:-../}:/work/jkent
+      # Scraper code. Mounted *as* /work/juriscraper whatever the checkout is
+      # called on the host, so `import juriscraper` resolves; the entrypoint
+      # also puts it on PYTHONPATH for the not-pip-installable case.
+      - ${JKENT_JURISCRAPER_PATH:?set JKENT_JURISCRAPER_PATH to a juriscraper checkout}:/work/juriscraper
+      # Run databases and downloaded archives.
+      - ${JKENT_RUNS_PATH:-./runs}:/work/runs
+      # Browser profiles (the camoufox fingerprint options and init scripts a
+      # scraper asks for). Without this a scraper runs profile-less, behind
+      # one warning. Read-only: a run only reads a profile's manifest.
+      - ${JKENT_HOME:-~/.jkent}:/work/jkent-home:ro
+    # The camoufox browser is baked into the image (XDG_CACHE_HOME=/cache), so
+    # nothing else needs to persist between containers. /tmp is tmpfs because
+    # browser profiles and Xvfb logs churn there and none of it should outlive
+    # the run.
+    tmpfs:
+      - /tmp
+    stdin_open: true
+    tty: true

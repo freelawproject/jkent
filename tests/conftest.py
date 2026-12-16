@@ -61,6 +61,10 @@ from tests.servers import RouteHandler, StartedServer, start_app
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
 
+# ``--camoufox`` and its marker gate (``tests/camoufox_flag.py``); pytester
+# is for that plugin's own tests.
+pytest_plugins = ["pytester", "tests.camoufox_flag"]
+
 # Hypothesis profiles — select with ``--hypothesis-profile NAME`` or
 # ``HYPOTHESIS_PROFILE=NAME``. Tests that pin their own ``max_examples`` are
 # unaffected; the unpinned ones (the unified-driver rigs/conformance) follow

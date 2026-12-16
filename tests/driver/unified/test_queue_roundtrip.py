@@ -179,8 +179,8 @@ _via = st.none() | st.one_of(
         ViaFormSubmit,
         form_selector=_selector,
         submit_selector=st.none() | _key,
-        field_data=st.dictionaries(
-            _key, _text | st.lists(_text, max_size=2), max_size=3
+        field_data=st.lists(
+            st.tuples(_key, _text | st.lists(_text, max_size=2)), max_size=3
         ),
         description=_text,
     ),

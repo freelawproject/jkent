@@ -11,10 +11,16 @@ the compactor.
 
 from __future__ import annotations
 
+from jkent.driver.unified_driver.bootstrap import (
+    RunBootstrapper,
+    build_transport,
+    resolve_browser_profile,
+)
 from jkent.driver.unified_driver.circuit_breaker import (
     CircuitBreaker,
     CircuitBreakerPolicy,
 )
+from jkent.driver.unified_driver.compaction import Compactor, Compactors
 from jkent.driver.unified_driver.persistence import (
     ErrorBudget,
     ErrorSink,
@@ -34,6 +40,8 @@ from jkent.driver.unified_driver.rate_limiter import (
     ReactivePaceLimiter,
     Turn,
 )
+from jkent.driver.unified_driver.run import ScrapeRun
+from jkent.driver.unified_driver.steps import StepExecutor
 from jkent.driver.unified_driver.transport import (
     MAX_RETRY_AFTER_S,
     ArchiveStream,
@@ -49,36 +57,55 @@ from jkent.driver.unified_driver.transport import (
 from jkent.driver.unified_driver.transport.httpx_transport import (
     HttpxTransport,
 )
+from jkent.driver.unified_driver.transport.playwright_transport import (
+    PlaywrightTransport,
+)
+from jkent.driver.unified_driver.wiring import (
+    RunCollaborators,
+    RunConfig,
+    RunHooks,
+)
+from jkent.driver.unified_driver.worker import PoolWorker
 
 __all__ = [
     "AdaptiveRateLimiter",
+    "CappedPaceLimiter",
     "ArchiveStream",
     "AwaitCondition",
-    "CappedPaceLimiter",
     "CircuitBreaker",
     "CircuitBreakerPolicy",
+    "Compactor",
+    "Compactors",
     "DEFAULT_ADAPTIVE_LADDER",
     "MAX_RETRY_AFTER_S",
+    "StepExecutor",
     "ErrorBudget",
     "ErrorSink",
     "FileArchiveStream",
     "HttpxTransport",
     "NoopHandle",
     "NoopRateLimiter",
+    "PlaywrightTransport",
+    "PoolWorker",
     "QueuedRequest",
-    "RateLimiter",
-    "RateLimiters",
-    "RequestQueue",
-    "ResponseStorage",
-    "RowOnlyErrorSink",
-    "StatelessTransport",
-    "parse_retry_after",
-    "Transport",
-    "WorkerHandle",
     "ProbeReport",
     "RateLimiter",
     "RateLimiters",
     "ReactivePaceLimiter",
     "Turn",
+    "RequestQueue",
+    "ResponseStorage",
+    "RowOnlyErrorSink",
+    "RunBootstrapper",
+    "RunCollaborators",
+    "RunConfig",
+    "RunHooks",
+    "ScrapeRun",
+    "StatelessTransport",
+    "build_transport",
+    "parse_retry_after",
+    "resolve_browser_profile",
+    "Transport",
+    "WorkerHandle",
     "WorkerPool",
 ]

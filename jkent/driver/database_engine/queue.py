@@ -38,7 +38,7 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
 
     from jkent.driver.database_engine.sql_manager import (
         DequeuedRow,
@@ -213,12 +213,32 @@ class RequestQueue:
         Returns:
             The insert's outcome, as ``insert_request`` reports it.
         """
+        return await self.db.insert_request(
+            await self.root_request_row(request, deduplicate=deduplicate)
+        )
+
+    async def root_request_row(
+        self, request: Request, *, deduplicate: bool = True
+    ) -> RequestInsert:
+        """The row :meth:`insert_root_request` inserts, without inserting it.
+
+        For a caller that writes it inside a transaction of its own, with
+        ``insert_request_in_session``.
+
+        Args:
+            request: The request to serialize.
+            deduplicate: Keep the request's dedup key. ``False`` clears it,
+                so the row always inserts.
+
+        Returns:
+            The row to insert.
+        """
         # A hand-built request can still carry async field resolvers.
         request = await request.resolve_deferred_fields()
         request_data = self._insert_payload(request)
         if not deduplicate:
             request_data.deduplication_key = None
-        return await self.db.insert_request(request_data)
+        return request_data
 
     @ensure(
         lambda self, result: (  # pyrefly: ignore[implicit-any-lambda]
@@ -342,15 +362,29 @@ class RequestQueue:
             reseedable=request.reseedable,
         )
 
-    async def get_next_request(self) -> Dequeued | None:
+    async def get_next_request(
+        self, lanes: Collection[str] | None = None
+    ) -> Dequeued | None:
         """Get the next pending request from the database.
 
+        Args:
+            lanes: Rate-limit lane names to claim from; ``None`` for any
+                lane. A worker passes the lanes that can send now, so a
+                request is only claimed when its lane is ready for it. A
+                pre-resolved request is never sent, so it is claimed
+                whatever lanes are passed, none included.
+
         Returns:
-            :class:`Dequeued`, or None if queue is empty.
+            :class:`Dequeued`, or None if no request qualifies.
 
         Notes:
             - Skips requests in retry backoff (started_at > current time)
         """
+        codes = (
+            None
+            if lanes is None
+            else [self._rate_limits.encode(name) for name in lanes]
+        )
         # Atomically dequeue the next pending request (UPDATE ... RETURNING,
         # so two workers can never claim the same row).
         #
@@ -361,7 +395,7 @@ class RequestQueue:
         self._in_flight += 1
         handed_over = False
         try:
-            row = await self.db.dequeue_next_request()
+            row = await self.db.dequeue_next_request(codes)
             if row is None:
                 return None
             try:
@@ -411,6 +445,13 @@ class RequestQueue:
     async def restamp_request_start(self, request_id: int) -> None:
         """Re-stamp a request's start to now, after the rate-limit gate."""
         await self.db.restamp_request_start(request_id)
+
+    async def release_request(self, request_id: int) -> None:
+        """Return an interrupted claim to pending.
+
+        See :meth:`SQLManager.release_request`.
+        """
+        await self.db.release_request(request_id)
 
     def _deserialize_request(self, row: DequeuedRow) -> Request:
         """Deserialize a dequeued database row to a Request.

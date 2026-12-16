@@ -369,10 +369,10 @@ async def test_empty_post_is_urlencoded_only_for_a_form(
     """A fieldless form POST goes out urlencoded, as a browser sends it.
 
     Regression: ``Form.submit`` on a form with nothing to submit yields
-    ``data == {}``, which httpx2 sends with no Content-Type at all (the
+    ``data == []``, which httpx2 sends with no Content-Type at all (the
     browser still says urlencoded, and a server may 415 the bare POST). A
     scraper's own empty POST is left as httpx2 sends it — the queue stores
-    ``{}`` and ``None`` alike, so only a form via tells the two apart.
+    ``[]`` and ``None`` alike, so only a form via tells the two apart.
     """
     received: dict[str, object] = {}
 
@@ -391,7 +391,7 @@ async def test_empty_post_is_urlencoded_only_for_a_form(
         )
         form = PageElement(doc, url).find_form(Selector.CSS("#f"), "form")
         request = form.submit(step="parse")
-        assert request.request.data == {}
+        assert request.request.data == []
     else:
         request = Request(
             request=HTTPRequestParams(

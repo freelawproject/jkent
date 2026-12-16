@@ -81,12 +81,32 @@ class ProxySetting(Enum):
         ENVIRONMENT: The environment's proxy settings (``HTTP_PROXY``,
             ``HTTPS_PROXY``, ``ALL_PROXY``, ``NO_PROXY``), falling back to
             the OS proxy settings on macOS and Windows; with none set, a
-            direct connection.
+            direct connection. A browser is launched with no proxy option,
+            so it applies its own system/environment handling.
         DIRECT: A direct connection, whatever the environment says.
     """
 
     ENVIRONMENT = "environment"
     DIRECT = "direct"
+
+
+def resolve_proxy(
+    proxy: str | ProxySetting | None,
+    scraper: type[BaseScraper[Any]] | BaseScraper[Any],
+) -> str | ProxySetting:
+    """The proxy a transport uses, by the rule :class:`ProxySetting` states.
+
+    Args:
+        proxy: The run's choice; ``None`` defers to the scraper.
+        scraper: The scraper whose ``proxy`` applies next.
+
+    Returns:
+        The first choice made, else :attr:`ProxySetting.ENVIRONMENT`.
+    """
+    for choice in (proxy, scraper.proxy):
+        if choice is not None:
+            return choice
+    return ProxySetting.ENVIRONMENT
 
 
 class DriverRequirement(Enum):
@@ -107,7 +127,10 @@ class DriverRequirement(Enum):
         FF_ALIKE: Requires a Firefox-like browser profile.
         CHROME_ALIKE: Requires a Chrome-like browser profile.
         RCAP_HANDLER: Requires reCAPTCHA interstitial handling (auto-selects Camoufox).
-        CFCAP_HANDLER: Requires Cloudflare interstitial handling (auto-selects Camoufox).
+        CFCAP_HANDLER: Requires Cloudflare interstitial handling (auto-selects
+            Camoufox). Runs headed, so it needs a display (Xvfb in the
+            container); a headless setting for it raises
+            :class:`ScraperConfigError` when the transport is built.
         H11_HEADER_FIXES: Loosen h11 response-header validation.
         FOLLOW_REDIRECTS: Have httpx2 follow 3xx redirects automatically.
         STRICTLY_SERIAL: One worker; on transient retry, idle until the
@@ -234,7 +257,8 @@ class BaseScraper(Generic[ScraperReturnType]):
             should be paced separately from the default (``Request(rate_limit=
             name)`` / ``@step(rate_limit=name)``). See
             :mod:`jkent.common.rate_limits`.
-        default_headers: Baseline HTTP headers for every httpx2 request.
+        default_headers: Baseline HTTP headers for every request, on every
+            transport.
     """
 
     # === METADATA FOR AUTODOC ===
@@ -269,16 +293,20 @@ class BaseScraper(Generic[ScraperReturnType]):
     # live run used is refused. Validated in __init_subclass__.
     named_rate_limits: ClassVar[Mapping[str, Pace]] = {}
 
-    # Baseline HTTP headers the httpx2 transport sends with every request.
-    # A per-request header with the same name (matched case-insensitively,
+    # Baseline HTTP headers every transport sends with every request. A
+    # per-request header with the same name (matched case-insensitively,
     # including permanent headers merged into the request) overrides the
-    # default. The Playwright/Camoufox transports ignore these — the
-    # browser supplies its own headers. An escape hatch, rarely needed: a
-    # default here applies to every request, so e.g. a Content-Type default
-    # also relabels form bodies. A Cookie default is folded into each
-    # request's own cookies, over the session's — unless the request sets
-    # its own Cookie header, which replaces the default whole, like any
-    # other header. A request's cookies= still merges by name over either.
+    # default. An escape hatch, rarely needed: a default here applies to
+    # every request, so e.g. a Content-Type default also relabels form
+    # bodies. Over httpx2, a Cookie default is folded into each request's
+    # own cookies, over the session's — unless the request sets its own
+    # Cookie header, which replaces the default whole, like any other
+    # header. A request's cookies= still merges by name over either. The
+    # Playwright/Camoufox transports send the defaults to the request's own
+    # origin only — the document, its same-origin redirects and the page's
+    # same-origin sub-requests, never the third-party hosts the page loads
+    # from — except that a redirect to another origin still carries them.
+    # A Cookie default has no effect there: the browser sends its own.
     default_headers: ClassVar[Mapping[str, str]] = {}
 
     # Driver requirements — capabilities the scraper needs from its driver.
@@ -295,9 +323,10 @@ class BaseScraper(Generic[ScraperReturnType]):
     #         return ctx
     ssl_context: ClassVar[ssl.SSLContext | None] = None
 
-    # The proxy this scraper's HTTP requests go through: a proxy URL, a
-    # ProxySetting, or None to leave it to the environment. A proxy set in
-    # the run's config wins over this.
+    # The proxy this scraper's requests go through, on the HTTP and browser
+    # transports alike: a proxy URL, a ProxySetting, or None to leave it to
+    # the environment. A proxy set in the run's config wins over this (see
+    # resolve_proxy).
     proxy: ClassVar[str | ProxySetting | None] = None
 
     # ------------------------------------------------------------------
@@ -668,9 +697,8 @@ class BaseScraper(Generic[ScraperReturnType]):
 
         For speculative entries (parameter subclassing the Speculative ABC),
         the validated model instance is stored in ``_speculation_templates``
-        (paired with the raw seed value it was validated from) for the driver
-        to consume during speculation seeding. No requests are yielded for
-        speculative entries here.
+        for the driver to consume during speculation seeding. No requests are
+        yielded for speculative entries here.
 
         Args:
             params: List of single-key dicts mapping entry function name to kwargs.
@@ -693,6 +721,12 @@ class BaseScraper(Generic[ScraperReturnType]):
             for method, info in self._list_entry_info()
         }
 
+        # Each seeding starts its templates over: a scraper seeded a second
+        # time, as when a failed open is retried, would otherwise speculate
+        # every template twice.
+        templates: dict[str, list[Speculative]] = {}
+        self._speculation_templates = templates
+
         for invocation in params:
             for func_name, kwargs_dict in invocation.items():
                 if func_name not in entry_map:
@@ -705,20 +739,11 @@ class BaseScraper(Generic[ScraperReturnType]):
 
                 if meta.speculative:
                     # Store the validated Speculative model instance as a
-                    # template for the driver, alongside the raw seed value
-                    # it was validated from (persisted with the speculation
-                    # state so hosts can map state rows back to their seed).
-                    if not hasattr(self, "_speculation_templates"):
-                        self._speculation_templates: dict[
-                            str, list[tuple[Speculative, Any]]
-                        ] = {}
-                    if func_name not in self._speculation_templates:
-                        self._speculation_templates[func_name] = []
+                    # template for the driver.
+                    templates.setdefault(func_name, [])
                     assert meta.speculative_param is not None
-                    template = validated_kwargs[meta.speculative_param]
-                    raw_seed_value = kwargs_dict.get(meta.speculative_param)
-                    self._speculation_templates[func_name].append(
-                        (template, raw_seed_value)
+                    templates[func_name].append(
+                        validated_kwargs[meta.speculative_param]
                     )
                 else:
                     for request in method(**validated_kwargs):

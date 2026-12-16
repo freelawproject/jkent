@@ -25,14 +25,17 @@ CREATE INDEX idx_requests_compression_dict ON requests (compression_dict_id);
 -- index: idx_requests_parent
 CREATE INDEX idx_requests_parent ON requests (parent_request_id);
 
+-- index: idx_requests_preresolved
+CREATE INDEX idx_requests_preresolved ON requests (status, priority, id) WHERE preresolved IS 1;
+
 -- index: idx_requests_response_status_code
 CREATE INDEX idx_requests_response_status_code ON requests (response_status_code);
 
 -- index: idx_requests_speculation
 CREATE INDEX idx_requests_speculation ON requests (speculation_tracking_id);
 
--- index: idx_requests_status_priority
-CREATE INDEX idx_requests_status_priority ON requests (status, priority, id);
+-- index: idx_requests_status_lane_priority
+CREATE INDEX idx_requests_status_lane_priority ON requests (status, rate_limit, priority, id);
 
 -- index: idx_requests_step
 CREATE INDEX idx_requests_step ON requests (step);
@@ -101,6 +104,16 @@ CREATE TABLE errors (
 	FOREIGN KEY(request_id) REFERENCES requests (id) ON DELETE CASCADE
 );
 
+-- table: incidental_request_headers
+CREATE TABLE incidental_request_headers (
+	id INTEGER NOT NULL,
+	headers_md5 BLOB NOT NULL,
+	headers_json VARCHAR NOT NULL,
+	PRIMARY KEY (id),
+	CONSTRAINT uq_irh_headers_md5 UNIQUE (headers_md5),
+	CONSTRAINT ck_incidental_request_headers_headers_json_valid CHECK (json_valid(headers_json))
+);
+
 -- table: incidental_request_storage
 CREATE TABLE incidental_request_storage (
 	id INTEGER NOT NULL,
@@ -123,7 +136,7 @@ CREATE TABLE incidental_requests (
 	resource_type VARCHAR NOT NULL,
 	method VARCHAR NOT NULL,
 	url VARCHAR NOT NULL,
-	headers_json VARCHAR,
+	headers_id INTEGER,
 	body BLOB,
 	status_code INTEGER,
 	failure_reason VARCHAR,
@@ -132,8 +145,8 @@ CREATE TABLE incidental_requests (
 	from_cache BOOLEAN,
 	created_at DATETIME DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
 	storage_id INTEGER,
-	CONSTRAINT ck_incidental_requests_headers_json_valid CHECK (json_valid(headers_json)),
 	FOREIGN KEY(parent_request_id) REFERENCES requests (id) ON DELETE CASCADE,
+	FOREIGN KEY(headers_id) REFERENCES incidental_request_headers (id),
 	FOREIGN KEY(storage_id) REFERENCES incidental_request_storage (id)
 );
 
@@ -259,10 +272,8 @@ CREATE TABLE speculation_tracking (
 	param_index INTEGER DEFAULT 0 NOT NULL,
 	template_json VARCHAR,
 	updated_at DATETIME DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
-	seed_value_json VARCHAR,
 	PRIMARY KEY (id),
 	CONSTRAINT ck_speculation_tracking_template_json_valid CHECK (json_valid(template_json)),
-	CONSTRAINT ck_speculation_tracking_seed_value_json_valid CHECK (json_valid(seed_value_json)),
 	UNIQUE (func_name)
 );
 

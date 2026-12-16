@@ -10,6 +10,7 @@ Tables:
 - errors: Detailed error tracking with type-specific fields
 - speculation_tracking: Speculative protocol tracking state
 - incidental_request_storage: Deduplicated content for browser requests
+- incidental_request_headers: Interned request headers for browser requests
 - incidental_requests: Browser-initiated network requests (Playwright)
 - schema_info: Schema version tracking
 
@@ -68,6 +69,7 @@ __all__ = [
     "Error",
     "ErrorType",
     "IncidentalRequest",
+    "IncidentalRequestHeaders",
     "IncidentalRequestStorage",
     "Request",
     "RequestStatus",
@@ -204,10 +206,30 @@ class Request(CompressedPayloadColumns, Base):
             name="uq_requests_dedup_key",
             sqlite_on_conflict="IGNORE",
         ),
-        # Ties within a priority dequeue FIFO by id. Named explicitly: with
-        # ANALYZE statistics SQLite will not order by the rowid an index
-        # carries implicitly, and falls back to a sort.
-        sa.Index("idx_requests_status_priority", "status", "priority", "id"),
+        # Dequeue order within one rate-limit lane: by priority, ties FIFO
+        # by id. A dequeue searches it once per lane it claims from, and
+        # one that claims from any lane reads the pending lanes off it
+        # too. ``id`` is named explicitly: with ANALYZE statistics SQLite
+        # will not order by the rowid an index carries implicitly, and
+        # falls back to a sort.
+        sa.Index(
+            "idx_requests_status_lane_priority",
+            "status",
+            "rate_limit",
+            "priority",
+            "id",
+        ),
+        # The pre-resolved rows, in dequeue order. A dequeue for some lanes
+        # claims these whatever their lane, and without this index finding
+        # the best one walks every pending row. Partial, so only those rows
+        # pay for it.
+        sa.Index(
+            "idx_requests_preresolved",
+            "status",
+            "priority",
+            "id",
+            sqlite_where=sa.text("preresolved IS 1"),
+        ),
         sa.Index("idx_requests_step", "step"),
         sa.Index("idx_requests_cache_key", "cache_key"),
         sa.Index("idx_requests_parent", "parent_request_id"),
@@ -964,11 +986,7 @@ class SpeculationTracking(Base):
 
     __tablename__ = "speculation_tracking"
     # func_name is UNIQUE (below); its automatic index serves the lookups.
-    __table_args__ = (
-        *json_checks(
-            "speculation_tracking", "template_json", "seed_value_json"
-        ),
-    )
+    __table_args__ = (*json_checks("speculation_tracking", "template_json"),)
 
     id: Mapped[int] = mapped_column(primary_key=True, doc="Surrogate key.")
     func_name: Mapped[str] = mapped_column(
@@ -1030,15 +1048,6 @@ class SpeculationTracking(Base):
             "``_speculation.py`` therefore sets it explicitly."
         ),
     )
-    # The raw (pre-validation) seed value this template came from, as JSON —
-    # e.g. the "[cursor_key]" reference string a host seeded with, so the host
-    # can map state rows back to its cursor store without re-deriving jkent's
-    # index assignment.
-    seed_value_json: Mapped[str | None] = mapped_column(
-        doc=(
-            "Raw (pre-validation) seed value this template came from, as JSON."
-        )
-    )
 
 
 class IncidentalRequestStorage(CompressedPayloadColumns, Base):
@@ -1080,6 +1089,45 @@ class IncidentalRequestStorage(CompressedPayloadColumns, Base):
     )
 
 
+class IncidentalRequestHeaders(Base):
+    """Interned request headers for incidental browser requests.
+
+    One row per distinct header set in a crawl, identified solely by
+    ``headers_md5``. A browser sends the same few header sets on most of a
+    page's sub-requests — on one production run, 11% of 1.3M captures'
+    headers were distinct, and storing each inline cost 1.4GB — so a
+    capture points here rather than carrying its own copy.
+    """
+
+    __tablename__ = "incidental_request_headers"
+    __table_args__ = (
+        sa.UniqueConstraint("headers_md5", name="uq_irh_headers_md5"),
+        *json_checks("incidental_request_headers", "headers_json"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        primary_key=True,
+        doc="Surrogate key, referenced by ``incidental_requests.headers_id``.",
+    )
+    headers_md5: Mapped[bytes] = mapped_column(
+        LargeBinary,
+        doc=(
+            "Raw 16-byte MD5 digest of ``headers_json``'s UTF-8 text, exactly "
+            "as stored. This row's whole identity, and unique. The text is "
+            "hashed as captured, not re-serialized: header order is the "
+            "browser's, so the same headers sent in another order are "
+            "another row."
+        ),
+    )
+    headers_json: Mapped[str] = mapped_column(
+        doc=(
+            "JSON object of request headers, as the capture recorded them. "
+            "NOT NULL: a capture with no headers gets no row here at all "
+            "(``incidental_requests.headers_id`` stays NULL)."
+        )
+    )
+
+
 class IncidentalRequest(Base):
     """Browser-initiated network requests (Playwright driver).
 
@@ -1088,14 +1136,14 @@ class IncidentalRequest(Base):
     APIs behind the page. Everything particular to the fetch is here; the
     response *body* lives in ``incidental_request_storage``, keyed by its
     own hash, so a payload repeated across a crawl costs a row here and
-    nothing there.
+    nothing there. The request headers are interned the same way, in
+    ``incidental_request_headers``.
     """
 
     __tablename__ = "incidental_requests"
     __table_args__ = (
         sa.Index("idx_incidental_requests_parent", "parent_request_id"),
         sa.Index("idx_incidental_requests_storage", "storage_id"),
-        *json_checks("incidental_requests", "headers_json"),
         {"sqlite_autoincrement": True},
     )
 
@@ -1123,8 +1171,14 @@ class IncidentalRequest(Base):
         )
     )
     url: Mapped[str] = mapped_column(doc="URL the browser requested.")
-    headers_json: Mapped[str | None] = mapped_column(
-        doc="JSON object of request headers."
+    headers_id: Mapped[int | None] = mapped_column(
+        ForeignKey("incidental_request_headers.id"),
+        doc=(
+            "The request headers the browser sent, shared with every other "
+            "capture that sent the same ones. NULL when the capture recorded "
+            "none. Not indexed: nothing deletes a headers row, and nothing "
+            "looks captures up by their headers."
+        ),
     )
     body: Mapped[bytes | None] = mapped_column(
         LargeBinary, doc="Request body the browser sent, if any."
